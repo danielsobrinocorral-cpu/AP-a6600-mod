@@ -1,0 +1,606 @@
+{
+  "kernel_and_rootfs": {
+    "vmlinux_path": "C:\\Users\\danie\\Downloads\\a6600-mod\\firmware\\unpacked_a6600\\firmware.tar_unpacked\\0700_part_image\\dev\\nflasha3_unpacked\\vmlinux.bin",
+    "linux_banners": [
+      "Linux version 3.0.27_nl-rt106+ (jp10239@dic-build-scm-344) (gcc version 4.5.1 (20181205 (Sony CE Linux 8.2.6.0)) ) #1 SMP PREEMPT RT Wed Jul 15 02:41:16 JST 2020"
+    ],
+    "vmlinux_size": 4085888,
+    "has_proc_mem_strings": false,
+    "has_ptrace": true,
+    "accel_ko_thread_strings": [
+      "psm_acc_async_thread",
+      "psm_acc_async_thread"
+    ],
+    "vermagics": {
+      "accel.ko": [
+        "vermagic=3.0.27_nl-rt106+ SMP preempt mod_unload ARMv7 "
+      ],
+      "usb_extcmd.ko": [
+        "vermagic=3.0.27_nl-rt106+ SMP preempt mod_unload ARMv7 "
+      ],
+      "usbg_sen.ko": [
+        "vermagic=3.0.27_nl-rt106+ SMP preempt mod_unload ARMv7 "
+      ],
+      "dmm.ko": [
+        "vermagic=3.0.27_nl-rt106+ SMP preempt mod_unload ARMv7 "
+      ]
+    },
+    "libc_info": [
+      {
+        "path": "nflasha7_unpacked\\lib\\libc-2.11.2.so",
+        "size": 984276,
+        "banners": [
+          "GNU C Library stable release version 2.11.2, by Roland McGrath et al."
+        ],
+        "max_glibc": "GLIBC_2.9",
+        "glibc_versions_count": 9
+      },
+      {
+        "path": "nflasha15_unpacked\\lib\\libcrypto.so.1.1",
+        "size": 1459464,
+        "banners": [],
+        "max_glibc": "GLIBC_2.7",
+        "glibc_versions_count": 2
+      }
+    ],
+    "busybox_info": [
+      {
+        "path": "nflasha7_unpacked\\bin\\busybox",
+        "size": 396600,
+        "versions": [
+          "BusyBox v1.29.3 (2018-12-07 16:14:33 JST)",
+          "BusyBox v1.29.3"
+        ],
+        "applets_string_present": {
+          "mount": true,
+          "tar": true,
+          "sha256sum": true,
+          "cat": true,
+          "rm": true,
+          "mkdir": true,
+          "rmdir": true,
+          "mv": true,
+          "cp": true,
+          "sleep": true,
+          "grep": true,
+          "sort": true,
+          "head": false,
+          "gunzip": true,
+          "nc": true,
+          "tr": true,
+          "chmod": true,
+          "ls": true
+        }
+      }
+    ],
+    "tmp_bt_dir_in_n7": true,
+    "tmp_bt_dir_in_n3_initrd": false,
+    "psm_dig_level_hits": {}
+  },
+  "mlv2_guard_arm": {
+    "path": "C:\\Users\\danie\\Downloads\\a6600-mod\\a6600_port\\build\\mlv2\\mlv2_guard_arm",
+    "exists": true,
+    "size": 1321852,
+    "machine": "EM_ARM",
+    "type": "ET_EXEC",
+    "entry": "0x21914",
+    "e_flags": "0x5000200",
+    "eabi_version": 5,
+    "float_abi_hard": false,
+    "float_abi_soft": true,
+    "segments": [
+      {
+        "type": "PT_PHDR",
+        "vaddr": "0x10034",
+        "filesz": 224,
+        "memsz": 224,
+        "flags": 4
+      },
+      {
+        "type": "PT_LOAD",
+        "vaddr": "0x10000",
+        "filesz": 6420,
+        "memsz": 6420,
+        "flags": 4
+      },
+      {
+        "type": "PT_LOAD",
+        "vaddr": "0x21914",
+        "filesz": 60972,
+        "memsz": 60972,
+        "flags": 5
+      },
+      {
+        "type": "PT_LOAD",
+        "vaddr": "0x40740",
+        "filesz": 316,
+        "memsz": 29476,
+        "flags": 6
+      },
+      {
+        "type": "PT_TLS",
+        "vaddr": "0x30740",
+        "filesz": 0,
+        "memsz": 4,
+        "flags": 4
+      },
+      {
+        "type": "PT_GNU_STACK",
+        "vaddr": "0x0",
+        "filesz": 0,
+        "memsz": 16777216,
+        "flags": 6
+      },
+      {
+        "type": "PT_ARM_EXIDX",
+        "vaddr": "0x10114",
+        "filesz": 1072,
+        "memsz": 1072,
+        "flags": 4
+      }
+    ],
+    "text_addr": "0x21914",
+    "text_size": 60972,
+    "svc_count": 41,
+    "tls_mrc_count": 7,
+    "tls_samples": [
+      "0x24020: mrc p15, #0, r0, c13, c0, #3",
+      "0x24490: mrc p15, #0, r2, c13, c0, #3",
+      "0x24cb4: mrc p15, #0, r1, c13, c0, #3",
+      "0x27848: mrc p15, #0, r3, c13, c0, #3",
+      "0x2796c: mrc p15, #0, r1, c13, c0, #3"
+    ],
+    "syscalls_static": {
+      "140:_llseek": 1,
+      "145:readv": 1,
+      "146:writev": 1,
+      "163:sys_163": 1,
+      "168:sys_168": 1,
+      "192:mmap2": 2,
+      "1:exit": 1,
+      "217:getdents64": 1,
+      "221:fcntl64": 5,
+      "240:futex": 10,
+      "242:sys_242": 1,
+      "248:exit_group": 1,
+      "256:set_tid_address": 1,
+      "26:ptrace": 1,
+      "3:read": 1,
+      "54:ioctl": 2,
+      "5:open": 3,
+      "6:close": 4,
+      "91:munmap": 1,
+      "dynamic_or_indirect": 2
+    },
+    "high_syscalls_ge_375": [],
+    "notable_symbols": [
+      "ptrace",
+      "ptrace.c"
+    ],
+    "has_dynamic_interp": false
+  },
+  "libtestcmd": {
+    "path": "C:\\Users\\danie\\Downloads\\a6600-mod\\firmware\\unpacked_a6600\\firmware.tar_unpacked\\0700_part_image\\dev\\nflasha15_unpacked\\lib\\libtestcmd.so",
+    "size": 10080,
+    "pt_load": [
+      {
+        "offset": "0x0",
+        "vaddr": "0x0",
+        "filesz": "0x203c",
+        "memsz": "0x203c",
+        "flags": "0x5",
+        "end_file": "0x203c",
+        "end_page": "0x3000"
+      },
+      {
+        "offset": "0x203c",
+        "vaddr": "0xa03c",
+        "filesz": "0x1f8",
+        "memsz": "0x1fc",
+        "flags": "0x6",
+        "end_file": "0xa234",
+        "end_page": "0xb000"
+      }
+    ],
+    "cave_start": "0x2800",
+    "cave_end": "0x3000",
+    "cave_clear_of_code": true,
+    "cave_inside_rx_page": true,
+    "gap_before_cave": 1988
+  },
+  "viewUnified2": {
+    "path": "C:\\Users\\danie\\Downloads\\a6600-mod\\firmware\\unpacked_a6600\\firmware.tar_unpacked\\0700_part_image\\dev\\nflasha15_unpacked\\lib\\viewUnified2.so",
+    "size": 11553828,
+    "hooks_disasm": {
+      "set_root": [
+        "0x5ad024: 0446       mov r4, r0",
+        "0x5ad026: 00af       add r7, sp, #0",
+        "0x5ad028: 51b1       cbz r1, #0x5ad040",
+        "0x5ad02a: 00f5c233   add.w r3, r0, #0x18400",
+        "0x5ad02e: 03f52b73   add.w r3, r3, #0x2ac",
+        "0x5ad032: 1960       str r1, [r3]",
+        "0x5ad034: fff7e4fe   bl #0x5ace00",
+        "0x5ad038: 0120       movs r0, #1",
+        "0x5ad03a: 84f80002   strb.w r0, [r4, #0x200]",
+        "0x5ad03e: 98bd       pop {r3, r4, r7, pc}",
+        "0x5ad040: 0846       mov r0, r1",
+        "0x5ad042: 98bd       pop {r3, r4, r7, pc}",
+        "0x5ad044: 00f5c230   add.w r0, r0, #0x18400",
+        "0x5ad048: 00f52d70   add.w r0, r0, #0x2b4",
+        "0x5ad04c: 80b5       push {r7, lr}",
+        "0x5ad04e: 00af       add r7, sp, #0",
+        "0x5ad050: 0160       str r1, [r0]",
+        "0x5ad052: 80bd       pop {r7, pc}"
+      ],
+      "refresh": [
+        "0x5ad450: 2de9f04f   push.w {r4, r5, r6, r7, r8, sb, sl, fp, lr}",
+        "0x5ad454: 9bb0       sub sp, #0x6c",
+        "0x5ad456: 06af       add r7, sp, #0x18",
+        "0x5ad458: 0446       mov r4, r0",
+        "0x5ad45a: 07f12000   add.w r0, r7, #0x20",
+        "0x5ad45e: 4ff0ff33   mov.w r3, #-1",
+        "0x5ad462: 7960       str r1, [r7, #4]",
+        "0x5ad464: bb64       str r3, [r7, #0x48]",
+        "0x5ad466: 7b64       str r3, [r7, #0x44]",
+        "0x5ad468: a4f74ee1   blx #0x151708",
+        "0x5ad46c: 0023       movs r3, #0",
+        "0x5ad46e: 3b64       str r3, [r7, #0x40]",
+        "0x5ad470: fb63       str r3, [r7, #0x3c]",
+        "0x5ad472: 04f5c233   add.w r3, r4, #0x18400",
+        "0x5ad476: 03f52b73   add.w r3, r3, #0x2ac",
+        "0x5ad47a: 2046       mov r0, r4",
+        "0x5ad47c: 1d68       ldr r5, [r3]",
+        "0x5ad47e: 2b68       ldr r3, [r5]"
+      ],
+      "open_item": [
+        "0x5ada14: 00f5c233   add.w r3, r0, #0x18400",
+        "0x5ada18: 03f52c73   add.w r3, r3, #0x2b0",
+        "0x5ada1c: 2de9f043   push.w {r4, r5, r6, r7, r8, sb, lr}",
+        "0x5ada20: 8bb0       sub sp, #0x2c",
+        "0x5ada22: 0d46       mov r5, r1",
+        "0x5ada24: 0446       mov r4, r0",
+        "0x5ada26: 1960       str r1, [r3]",
+        "0x5ada28: 00af       add r7, sp, #0",
+        "0x5ada2a: 0026       movs r6, #0",
+        "0x5ada2c: fff74efb   bl #0x5ad0cc",
+        "0x5ada30: 2046       mov r0, r4",
+        "0x5ada32: fef7afff   bl #0x5ac994",
+        "0x5ada36: 2b68       ldr r3, [r5]",
+        "0x5ada38: 07f12801   add.w r1, r7, #0x28",
+        "0x5ada3c: 2846       mov r0, r5",
+        "0x5ada3e: 41f8046d   str r6, [r1, #-0x4]!",
+        "0x5ada42: 1b69       ldr r3, [r3, #0x10]",
+        "0x5ada44: 9847       blx r3"
+      ],
+      "menu_refresh": [
+        "0x5adae0: 00f5c233   add.w r3, r0, #0x18400",
+        "0x5adae4: 03f52a73   add.w r3, r3, #0x2a8",
+        "0x5adae8: b0b5       push {r4, r5, r7, lr}",
+        "0x5adaea: 0446       mov r4, r0",
+        "0x5adaec: 1a78       ldrb r2, [r3]",
+        "0x5adaee: 00af       add r7, sp, #0",
+        "0x5adaf0: 0d46       mov r5, r1",
+        "0x5adaf2: 1ab1       cbz r2, #0x5adafc",
+        "0x5adaf4: 0022       movs r2, #0",
+        "0x5adaf6: 1a70       strb r2, [r3]",
+        "0x5adaf8: fff746f9   bl #0x5acd88",
+        "0x5adafc: 2046       mov r0, r4",
+        "0x5adafe: fff77ff9   bl #0x5ace00",
+        "0x5adb02: 2046       mov r0, r4",
+        "0x5adb04: fef7b8fa   bl #0x5ac078",
+        "0x5adb08: 2046       mov r0, r4",
+        "0x5adb0a: fef789fc   bl #0x5ac420",
+        "0x5adb0e: 2046       mov r0, r4"
+      ]
+    },
+    "pas_offsets_seen": {
+      "set_root": {
+        "#0x1118": [
+          "0x5ad074: movw r4, #0x1118",
+          "0x5ad12c: movw r3, #0x1118",
+          "0x5ad1d4: movw r3, #0x1118"
+        ],
+        "#0x2b": [
+          "0x5ad048: add.w r0, r0, #0x2b4",
+          "0x5ad058: add.w r0, r0, #0x2b8",
+          "0x5ad0e6: add.w r3, r3, #0x2b0",
+          "0x5ad18e: add.w r3, r3, #0x2b0"
+        ]
+      },
+      "refresh": {
+        "#0x2b": [
+          "0x5ad51c: add.w r3, r3, #0x2b8",
+          "0x5ad5a0: add.w r3, r3, #0x2b4"
+        ]
+      },
+      "open_item": {
+        "#0x2b": [
+          "0x5ada18: add.w r3, r3, #0x2b0"
+        ],
+        "#0x2c": [
+          "0x5ada20: sub sp, #0x2c",
+          "0x5adad6: add.w r7, r7, #0x2c"
+        ]
+      }
+    },
+    "rect_tables": {
+      "table1": [
+        {
+          "slot": 0,
+          "off": "0x807334",
+          "x": 17,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "110000005b004200"
+        },
+        {
+          "slot": 1,
+          "off": "0x80733c",
+          "x": 103,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "670000005b004200"
+        },
+        {
+          "slot": 2,
+          "off": "0x807344",
+          "x": 189,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "bd0000005b004200"
+        },
+        {
+          "slot": 3,
+          "off": "0x80734c",
+          "x": 275,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "130100005b004200"
+        },
+        {
+          "slot": 4,
+          "off": "0x807354",
+          "x": 361,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "690100005b004200"
+        },
+        {
+          "slot": 5,
+          "off": "0x80735c",
+          "x": 447,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "bf0100005b004200"
+        },
+        {
+          "slot": 6,
+          "off": "0x807364",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "raw": "0000000000000000"
+        },
+        {
+          "slot": 7,
+          "off": "0x80736c",
+          "x": 0,
+          "y": 0,
+          "w": 620,
+          "h": 348,
+          "raw": "000000006c025c01"
+        },
+        {
+          "slot": 8,
+          "off": "0x807374",
+          "x": 0,
+          "y": 0,
+          "w": 620,
+          "h": 348,
+          "raw": "000000006c025c01"
+        },
+        {
+          "slot": 9,
+          "off": "0x80737c",
+          "x": 541,
+          "y": 93,
+          "w": 8,
+          "h": 16,
+          "raw": "1d025d0008001000"
+        }
+      ],
+      "table2": [
+        {
+          "slot": 0,
+          "off": "0x8073b4",
+          "x": 17,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "110000005b004200"
+        },
+        {
+          "slot": 1,
+          "off": "0x8073bc",
+          "x": 103,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "670000005b004200"
+        },
+        {
+          "slot": 2,
+          "off": "0x8073c4",
+          "x": 189,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "bd0000005b004200"
+        },
+        {
+          "slot": 3,
+          "off": "0x8073cc",
+          "x": 275,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "130100005b004200"
+        },
+        {
+          "slot": 4,
+          "off": "0x8073d4",
+          "x": 361,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "690100005b004200"
+        },
+        {
+          "slot": 5,
+          "off": "0x8073dc",
+          "x": 447,
+          "y": 0,
+          "w": 91,
+          "h": 66,
+          "raw": "bf0100005b004200"
+        },
+        {
+          "slot": 6,
+          "off": "0x8073e4",
+          "x": 0,
+          "y": 0,
+          "w": 0,
+          "h": 0,
+          "raw": "0000000000000000"
+        },
+        {
+          "slot": 7,
+          "off": "0x8073ec",
+          "x": 256,
+          "y": 0,
+          "w": 24576,
+          "h": 519,
+          "raw": "0001000000600702"
+        },
+        {
+          "slot": 8,
+          "off": "0x8073f4",
+          "x": 40998,
+          "y": 519,
+          "w": 40999,
+          "h": 519,
+          "raw": "26a0070227a00702"
+        },
+        {
+          "slot": 9,
+          "off": "0x8073fc",
+          "x": 24578,
+          "y": 519,
+          "w": 24615,
+          "h": 518,
+          "raw": "0260070227600602"
+        }
+      ]
+    },
+    "plt_veneers": {
+      "setTextDirect": {
+        "off": "0x14ff2c",
+        "veneer_hex": "7847c046",
+        "is_bx_pc_nop": true,
+        "arm_stub": [
+          "0x14ff30: add ip, pc, #0x700000",
+          "0x14ff34: add ip, ip, #0xfa000",
+          "0x14ff38: ldr pc, [ip, #0x274]!"
+        ]
+      },
+      "setMode": {
+        "off": "0x1562f0",
+        "veneer_hex": "7847c046",
+        "is_bx_pc_nop": true,
+        "arm_stub": [
+          "0x1562f4: add ip, pc, #0x700000",
+          "0x1562f8: add ip, ip, #0xf5000",
+          "0x1562fc: ldr pc, [ip, #0xc18]!"
+        ]
+      }
+    },
+    "bss": {
+      "sh_addr": "0xb0c6c0",
+      "sh_size": "0x720c0",
+      "end": "0xb7e780",
+      "v1_anchor": "0xb7e780",
+      "tail_before_page_end": 2176
+    },
+    "got_verify": {
+      "0x94a1ac": {
+        "expected": "setTextDirect",
+        "actual": "_ZN9GEN_Label13setTextDirectEPKc"
+      },
+      "0x94bf14": {
+        "expected": "setMode",
+        "actual": "_ZN2ux6wgtsys6Widget7setModeENS1_10WidgetModeE"
+      }
+    }
+  },
+  "libObj": {
+    "path": "C:\\Users\\danie\\Downloads\\a6600-mod\\firmware\\unpacked_a6600\\firmware.tar_unpacked\\0700_part_image\\dev\\nflasha15_unpacked\\lib\\libObj.so",
+    "size": 20889004,
+    "znwj_plt_0xfda9c": {
+      "veneer_hex": "12c68fe2",
+      "arm_stub": [
+        "0xfdaa0: add ip, ip, #0x73000",
+        "0xfdaa4: ldr pc, [ip, #0xc7c]!",
+        "0xfdaa8: add ip, pc, #0x1200000"
+      ]
+    },
+    "event_ctor_0x8414dc": [
+      "0x8414dc: push {r4, r5, r7, lr}",
+      "0x8414de: mov r4, r0",
+      "0x8414e0: str r1, [r0, #4]",
+      "0x8414e2: add r7, sp, #0",
+      "0x8414e4: strb r2, [r0, #8]",
+      "0x8414e6: strb r3, [r0, #9]",
+      "0x8414e8: movs r0, #0x14",
+      "0x8414ea: blx #0xfda9c",
+      "0x8414ee: movs r1, #0",
+      "0x8414f0: mov r5, r0",
+      "0x8414f2: blx #0x1023ec",
+      "0x8414f6: str r5, [r4, #0xc]",
+      "0x8414f8: movs r0, #4"
+    ],
+    "evtmgr_push_0x842a88": [
+      "0x842a88: push.w {r4, r5, r6, r7, r8, lr}",
+      "0x842a8c: sub sp, #0x10",
+      "0x842a8e: mov r4, r0",
+      "0x842a90: add r7, sp, #8",
+      "0x842a92: mov r0, r1",
+      "0x842a94: mov r5, r1",
+      "0x842a96: mov r6, r2",
+      "0x842a98: bl #0x842974",
+      "0x842a9c: cmp r0, #1",
+      "0x842a9e: mov r8, r0",
+      "0x842aa0: beq #0x842aa6",
+      "0x842aa2: cmp r0, #3",
+      "0x842aa4: bne #0x842b14",
+      "0x842aa6: mov r0, r4"
+    ],
+    "dynsym_verify": {
+      "g_pEvtMgr": "0x142bd40",
+      "_ZN12EventManager4pushEP5Eventb": "0x842a89",
+      "_ZN5EventC1Emhh": "0x8414dd"
+    },
+    "znwj_rel_plt": [
+      {
+        "r_offset": "0x1371720",
+        "sym": "_Znwj"
+      }
+    ]
+  }
+}

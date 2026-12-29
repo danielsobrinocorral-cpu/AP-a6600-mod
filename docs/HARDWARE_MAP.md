@@ -1,0 +1,59 @@
+# Hardware & Firmware Map — Sony ILCE-6600 (`38114_05.2021081001`)
+
+Single source of truth for all **live-verified** physical RAM addresses, sensor layouts, calibration constants, and Gyroflow integration specs on the user's August 2021 factory sub-build (`38114_05.2021081001`).
+
+> **VA ↔ PA Mapping:** `PA = VA - 0x60000000` (`av-cam.bin` loads at `VA 0x635C6000` / `PA 0x035C6000`).
+
+---
+
+## 1. Firmware Fingerprints (Live Scan Verified)
+
+| Field | Value (`38114_05.2021081001`) | Notes |
+|---|---|---|
+| `VERSION` | `38114_05.2021081001` | Factory Aug 2021 v1.10 (differs from July 2020 `38114_02.2020071501`!) |
+| `AVCAM_SIZE` | `16925472` B | `/system/av-cam.bin` |
+| `AVCAM_FNV64` | `b68bf888dfebef69` | Full-file FNV-1a 64-bit |
+| `ORIL_MAGIC` | `0x4C49524F` | Offset `+0x04` of `av-cam.bin` |
+| `ORIL_DATA_VA` | `0x6450E500` | Fail-closed guard offset `+0xB8` |
+| `ORIL_DATA_SZ` | `0x000D103C` | Fail-closed guard offset `+0xBC` |
+| `LIB_IM` | `21820:bb127ecb` | `/usr/bin/im.elf` (`size:fnv4k`) |
+| `LIB_MPR` | `12665872:409f7b77` | `/usr/lib/libmpr.so` — **differs from July 2020!** |
+| `LIB_FSYS` | `411504:e1c5b626` | `/usr/lib/libInfraFsys.so` |
+
+---
+
+## 2. Live-Verified Physical RAM Addresses (`38114_05.2021081001`)
+
+| Symbol | Physical Addr (`PA`) | Virtual Addr (`VA`) | Format / Fields | Verified Live On |
+|---|---|---|---|---|
+| `MCU_PKT0_PA` | `0x040E4320` | `0x640E4320` | 128 B SPI packet 0 (same 4 KiB page `0x040E4000` as pkt1–4) | Run 6 |
+| `MCU_PKT1_PA` | `0x040E43A0` | `0x640E43A0` | `+0x5A` BE16 `ax_raw` (`-1g` upright), `+0x5C` BE16 `ay_raw`, `+0x5E` BE16 `az_raw` (`±2g` 3-axis accel) | Run 6, Phase A, Probe 1, v3 |
+| `MCU_PKT3_PA` | `0x040E44A0` | `0x640E44A0` | `+0x2A` BE16 `gx` (Pitch), `+0x2C` BE16 `gy` (Yaw), `+0x5C` BE16 `gz` (Roll, offset-binary `96..3854`, `±42°/s` cap), `+0x30/+0x32` BE16 IBIS Shift X/Y (`5997/32768 = 0.1830 µm/LSB`), `+0x56/+0x58` BE16 Roll Hall L/R | Runs 3–6, Phase A, Probe 1, v3 |
+| `RING_IDX_PA` | `0x0444E98A` | `0x6444E98A` | `uint16_t` (`0..15`), advances at crystal-exact **50.0000 Hz** (`19.99999 ms`) in PAL 25p (2× fps; 16 slots = 320 ms hardware buffer) | Runs 3–4, Probe 1, v3 |
+| `RING_16X10_PA` | `0x0444E992` | `0x6444E992` | 16 × 20 B native **LE16** slots: `+0x00` `gx`, `+0x02` `gy`, `+0x04` `gz`, `+0x06` `flen_mm`, `+0x08/+0x0A` cached IBIS X/Y (can zero in some modes — prefer `pkt3 +0x30/+0x32`), `+0x0E` rate/mode, `+0x10/+0x11` status | Runs 3–4, Probe 1, v3 |
+| `IMG_REC_FLAG_PA` | `0x0450C492` | `0x6450C492` | `uint8_t`: `0` in standby/menu/USB, flips cleanly `0 → 1` ~566 ms before video frame 0 on REC START, flips `1 → 0` on REC STOP | Probe 1 (`C0012`), v3 (`C0013`) |
+| `IMG_4K_FLAG_PA` | `0x0450C49A` | `0x6450C49A` | `uint8_t` Imager 4K thermal state flag | Probe 1 |
+| `IMG_MOV_THERM_PA` | `0x045BA140` | `0x645BA140` | Imager thermal timer struct (`+0x00` mode 0, `+0x10` mode 1) | Probe 1 |
+| `IBIS_CFG_PA` | `0x0434F454` | `0x6434F454` | `+0x00` `u32` IBIS enable (`0`=OFF, `1`=ON), `+0x20` `u32` OSS mode (`1`=OSS lens active), `+0x24` movie mode, `+0x38` lens mode, `+0x120` manual SteadyShot flen | Probe 1, v3 (`IBIS_EN=0` verified!) |
+| `LENS_MANUAL_PA` | `0x044C7988` | `0x644C7988` | `uint8_t`: `0` = electronic E-mount lens, `1` = manual/unmounted lens | Probe 1, v3 |
+| `LENS_FLEN_PA` | `0x04453F98` | `0x64453F98` | `+0x02` `uint16_t` LE: live electronic lens focal length in **`0.1 mm`** (`180` = `18.0 mm`, `1050` = `105.0 mm`) | Probe 1 (`18..105 mm`), v3 (`18..34 mm`) |
+| `LENS_SHIFT_PA` | `0x044541B6` | `0x644541B6` | `+0x00/+0x02` LE16 lens shift (read `0` on 18–105mm G OSS in Probe 1) | Probe 1 |
+| `SEQ_CTX_PA` | `0x044411CC` | `0x644411CC` | Sequence context (`+0x114` `movrec_mode`, `+0x788` SteadyShot movie state, `+0x790` manual flen) | Gyro Scan, Probe 1 |
+| `GYRO_STRUCT_PA` | `0x043D8F3C` | `0x643D8F3C` | Static/calibration gyro resource (`api_get_gyro_act_sens_rsrc`) | Gyro Scan |
+| `IBIS_AXIS_BASE_PA` | `0x04106948` | `0x64106948` | IBIS diagnostic struct (stride `0x2A8`), `IBIS_COMMON_PA = 0x0434EF4C` | Gyro Scan |
+
+---
+
+## 3. Verified Gyroflow Calibration & Coordinate Frame
+
+- **Right-handed intermediate camera frame (`make_gyroflow_v3.py`, unified `GSCALE_OUT = 0.000250000 rad/s/LSB`):**
+  - `gx_out` (`pitch_UP`) = `-0.001320 * (gx_raw - bx) / 0.000250` (`R² = 0.9866`, `±154°/s`)
+  - `gy_out` (`yaw_RIGHT`) = `-0.001223 * (gy_raw - by) / 0.000250` (`R² = 0.9942`, `±143°/s`)
+  - `gz_out` (`roll_CW`) = `+0.000379 * (gz_raw - bz) / 0.000250` (`R² = 0.9399`, hard-clips `±42°/s` in MCU)
+  - `ax_out = +ay_raw` (`pkt1 +0x5C`), `ay_out = +ax_raw` (`pkt1 +0x5A`, reads `-16,167 LSB = -1g` upright), `az_out = +az_raw` (`pkt1 +0x5E`), `ascale = 1 / |a_quiet| ≈ 0.00006198 g/LSB`.
+- **Gyroflow v1.7.1 orientation tag:** **`orientation,yxz`** (verified by Gyroflow Auto Sync ±1 ms AND visually verified Horizon Lock straightening a 32° sideways tilt to `0.0°`!).
+- **Rolling shutter (4K 25p full-width 6K-oversampled):** **`frame_readout_time = 33.3 ms`**, `frame_readout_direction = "TopToBottom"`.
+- **Dynamic Zoom `.gyroflow` injection (`make_gyroflow_v3.py`):**
+  - Export project with `--export-project 3` (embeds `file_metadata` as `base91(zlib(CBOR))`).
+  - Decode CBOR map, populate `lens_positions` (`{vid_us: fl_mm}`) and `lens_params` (`{vid_us: {"focal_length": fl_mm, ...}}`) shifted by exact autosync offset (`-566 ms`), add `calibration_data.interpolations` (`18, 24, 35, 50, 70, 105 mm`), re-encode CBOR → zlib → base91, and clear `gyro_source.filepath = ""`.
+  - Verified live on `C0013.MP4`: Gyroflow tracks `18.0 → 21.0 → 28.0 → 34.0 → 26.0 → 18.0 mm` frame-by-frame!

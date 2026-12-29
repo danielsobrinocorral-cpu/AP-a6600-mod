@@ -1,0 +1,73 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Compiled ARM binaries, staging & build outputs (rebuild locally via build_*.py)
+build/
+stage/
+*.so
+*.o
+*.a
+*.elf
+*.exe
+*.dll
+
+# NEVER commit Sony firmware binaries, memory dumps, or personal camera videos/photos!
+*.bin
+*.tar
+*.tar.gz
+*.gz
+*.MP4
+*.mp4
+*.MOV
+*.mov
+*.ARW
+*.arw
+*.JPG
+*.jpg
+*.JPEG
+*.jpeg
+*.PNG
+*.png
+*.XML
+*.xml
+*.gcsv
+*.csv
+*.gyroflow
+
+# Live camera capture / run folders
+gyro_test_*/
+mcu_dump_run*/
+phase_a_run*/
+rec_ibis_probe_run*/
+rec_gyro_v3_run*/
+test_clips_*/
+
+# Local run logs, receipts & transient probe outputs
+*_receipt.json
+*_output.txt
+*_logs.txt
+phase1_*.txt
+phase2_*.json
+phase2_*.txt
+probe_receipt_*.txt
+a6600_live_*.txt
+reference_layout_*.txt
+
+# Environment, secrets & OS/editor files
+.env
+.env.local
+*.bak
+*.tmp
+~$*
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+scratch/
