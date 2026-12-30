@@ -3,7 +3,8 @@
 Strictly RAM-only, Unicorn-verified tooling and telemetry loggers for the **Sony Alpha a6600 (`ILCE-6600`, FW v1.10, factory sub-build `38114_05.2021081001`)**, enabling:
 - **REC-Triggered Zero-Gap Gyroflow Stabilization (`v3`)**: Automatic REC start/stop detection, 50.00 Hz hardware ring-buffer draining (zero dropped samples), 6-axis IMU (3-axis gyro + 3-axis accelerometer for **Horizon Lock**), `33.3 ms` rolling-shutter correction, and **per-frame live Dynamic Zoom (`18–105 mm`)** embedded directly into `.gyroflow` projects.
 - **Cine422 (`4K 10b 420`)**: Verified genuine 10-bit recording in RAM (final cleanup pending).
-- **Planned:** Multi-clip SD-card gyro logging (`v4`), IBIS ON + Gyroflow subtraction (non-OSS lenses), `5 GHz BCM4339 Wi-Fi` custom-built for `LIB_MPR=12665872:409f7b77`, and optional Magic-Lantern-style SD cold boot (`prismboot`).
+- **Planned:** Direct SD `/GYROLOG/` sidecars via audited RTOS `libInfraFsys.so`, Sniper 23mm IBIS-ON calibration, `5 GHz BCM4339 Wi-Fi` custom-built for `LIB_MPR=12665872:409f7b77`, and optional Magic-Lantern-style SD autoload ([`docs/AUTOLOAD_PRISMBOOT_DESIGN.md`](./docs/AUTOLOAD_PRISMBOOT_DESIGN.md)).
+- **Built Offline (Unicorn-Verified, Ready for Live Test):** Multi-clip `v4` zero-gap RAM logger (`REC4V1`, up to 64 clips / ~25 min, FNV-1a checksums, zero SD corruption risk), `batch_gyroflow_v4.py` clip matcher, and `ibis_gyroflow.py` (IBIS analyzer + PyAV FFT optical-flow calibrator + net-motion `.gcsv` exporter).
 
 > **Legal & Privacy Note:** This repository contains **zero** Sony firmware binaries, **zero** compiled `.so` payloads, and **zero** personal videos or photos. All ARM payloads are built locally from clean C source via `build_*.py` and verified offline in Unicorn before touching hardware.
 

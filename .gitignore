@@ -45,6 +45,7 @@ mcu_dump_run*/
 phase_a_run*/
 rec_ibis_probe_run*/
 rec_gyro_v3_run*/
+rec_gyro_v4_run*/
 test_clips_*/
 
 # Local run logs, receipts & transient probe outputs
