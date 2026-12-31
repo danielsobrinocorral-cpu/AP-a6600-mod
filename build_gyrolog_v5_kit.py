@@ -151,7 +151,7 @@ GYRO5_C = r'''/* GyroLog v5 (SMOD v2) — Unlimited Streaming On-Card /GYROLOG/ 
 #define CFG_TOAST_OK_US           2500000u /* 2.5 s floating toast for READY / SAVED */
 #endif
 #ifndef CFG_TOAST_WARN_US
-#define CFG_TOAST_WARN_US         3500000u /* 3.5 s floating toast for warnings / errors */
+#define CFG_TOAST_WARN_US         6000000u /* 6.0 s full warning banner, then persistent corner badge */
 #endif
 
 /* Known Sony CXD90045 /dev/stream & /dev/mem RGBA4444 OSD surface sizes */
@@ -405,8 +405,11 @@ static void f_hex8(fmt_t *f, uint32_t v) {
 typedef struct {
     uint64_t until_us;
     uint64_t last_draw_us;
+    uint64_t last_err_draw_us;
     uint16_t accent;
+    uint8_t  err_badge_active;
     char     text[32];
+    char     err_tag[12];
 } osd_toast_t;
 
 static const uint8_t *osd_glyph5x7(char c) {
@@ -496,6 +499,73 @@ static void osd_draw_pill_to(uint32_t fb_va, const char *text, uint16_t accent, 
     }
 }
 
+static void osd_draw_err_badge_to(uint32_t fb_va, const char *tag, int clear) {
+    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
+    if (!fb_va || w < 320u || h < 240u || stride < w) return;
+    /* Small persistent red warning badge in top-right corner (112x22 px, clear of framing) */
+    uint32_t bw = 112u, bh = 22u;
+    uint32_t bx = w - bw - 12u;
+    uint32_t by = 8u;
+    volatile uint16_t *fb = (volatile uint16_t *)(uintptr_t)fb_va;
+    for (uint32_t y = by; y < by + bh; y++) {
+        volatile uint16_t *row = fb + (y * stride);
+        for (uint32_t x = bx; x < bx + bw; x++) {
+            if (clear) {
+                row[x] = OSD_COL_TRANSP;
+            } else {
+                int bdr = (y == by || y == by + bh - 1u || x == bx || x == bx + bw - 1u);
+                row[x] = bdr ? OSD_COL_WHITE : OSD_COL_RED;
+            }
+        }
+    }
+    if (clear || !tag) return;
+    uint32_t len = 0;
+    while (tag[len] && len < 10u) len++;
+    uint32_t tw = len * 10u;
+    uint32_t sx = bx + ((bw > tw) ? ((bw - tw) >> 1) : 3u);
+    uint32_t sy = by + 4u;
+    for (uint32_t i = 0; i < len && sx + 8u < bx + bw - 2u; i++, sx += 10u) {
+        const uint8_t *g = osd_glyph5x7(tag[i]);
+        for (uint32_t cx = 0; cx < 5u; cx++) {
+            uint8_t bits = g[cx];
+            for (uint32_t ry = 0; ry < 7u; ry++) {
+                if (!((bits >> ry) & 1u)) continue;
+                uint32_t px = sx + (cx << 1);
+                uint32_t py = sy + (ry << 1);
+                fb[py * stride + px] = OSD_COL_WHITE;
+                fb[(py + 1u) * stride + px] = OSD_COL_WHITE;
+                fb[py * stride + px + 1u] = OSD_COL_WHITE;
+                fb[(py + 1u) * stride + px + 1u] = OSD_COL_WHITE;
+            }
+        }
+    }
+}
+
+static void osd_render_err_badge(const osd_toast_t *t, int clear) {
+    if (!ST->osd_a) return;
+    osd_draw_err_badge_to(ST->osd_a, t ? t->err_tag : 0, clear);
+    if (ST->osd_b && ST->osd_b != ST->osd_a) {
+        osd_draw_err_badge_to(ST->osd_b, t ? t->err_tag : 0, clear);
+    }
+    __asm__ volatile("dsb" ::: "memory");
+}
+
+static void osd_set_err_badge(osd_toast_t *t, const char *tag) {
+    if (!tag || !tag[0]) {
+        if (t->err_badge_active) {
+            t->err_badge_active = 0;
+            osd_render_err_badge(t, 1);
+        }
+        return;
+    }
+    uint32_t i = 0;
+    for (; i < 11u && tag[i]; i++) t->err_tag[i] = tag[i];
+    t->err_tag[i] = 0;
+    t->err_badge_active = 1;
+    t->last_err_draw_us = mono_us();
+    osd_render_err_badge(t, 0);
+}
+
 static void osd_render_toast(const osd_toast_t *t, int clear) {
     if (!ST->osd_a) return;
     osd_draw_pill_to(ST->osd_a, t ? t->text : 0, t ? t->accent : 0u, clear);
@@ -521,14 +591,19 @@ static void osd_show_toast(osd_toast_t *t, uint32_t code, uint32_t arg, const ch
 }
 
 static void osd_tick_toast(osd_toast_t *t) {
-    if (!ST->toast_active || t->until_us == 0ULL) return;
     uint64_t now = mono_us();
-    if (now >= t->until_us) {
-        t->until_us = 0ULL;
-        osd_render_toast(t, 1);
-    } else if (now - t->last_draw_us >= 250000ULL) {
-        t->last_draw_us = now;
-        osd_render_toast(t, 0);
+    if (ST->toast_active && t->until_us != 0ULL) {
+        if (now >= t->until_us) {
+            t->until_us = 0ULL;
+            osd_render_toast(t, 1);
+        } else if (now - t->last_draw_us >= 250000ULL) {
+            t->last_draw_us = now;
+            osd_render_toast(t, 0);
+        }
+    }
+    if (t->err_badge_active && (now - t->last_err_draw_us >= 500000ULL)) {
+        t->last_err_draw_us = now;
+        osd_render_err_badge(t, 0);
     }
 }
 
@@ -918,6 +993,7 @@ static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast
     if (!drv) {
         ST->last_err = -40;
         osd_show_toast(toast, TOAST_NO_CARD, 0, "GYROLOG: NO SD CARD!", OSD_COL_RED, CFG_TOAST_WARN_US);
+        osd_set_err_badge(toast, "!NO SD");
         set_badge("NO SD");
         write_status("NO_CARD", "none", 0);
         return -40;
@@ -929,6 +1005,7 @@ static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast
         char tmsg[32];
         fmt_toast_num(tmsg, "GYROLOG SD FULL ", free_mb, "MB!");
         osd_show_toast(toast, TOAST_LOW_SPACE, free_mb, tmsg, OSD_COL_RED, CFG_TOAST_WARN_US);
+        osd_set_err_badge(toast, "!SD FULL");
         set_badge("SD FULL");
         write_status("LOW_SPACE", "none", drv);
         return -41;
@@ -938,9 +1015,13 @@ static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast
         char tmsg[32];
         fmt_toast_num(tmsg, "GYROLOG LOW SD ", free_mb, "MB");
         osd_show_toast(toast, TOAST_LOW_SPACE, free_mb, tmsg, OSD_COL_RED, CFG_TOAST_WARN_US);
-    } else if (ST->toast_active) {
-        /* Clear any lingering READY pill cleanly when REC starts */
-        osd_render_toast(toast, 1);
+        osd_set_err_badge(toast, "!LOW SD");
+    } else {
+        osd_set_err_badge(toast, 0);
+        if (ST->toast_active) {
+            /* Clear any lingering READY pill cleanly when REC starts */
+            osd_render_toast(toast, 1);
+        }
     }
 
     char dir_path[16];
@@ -1087,10 +1168,16 @@ static int stream_end_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast_t
         char smsg[32];
         fmt_toast_clip(smsg, "GYRO SAVED ", sc->clip_idx);
         osd_show_toast(toast, TOAST_SAVED, sc->clip_idx, smsg, OSD_COL_GREEN, CFG_TOAST_OK_US);
+        if (ST->last_free_mb < CFG_WARN_FREE_MB) {
+            osd_set_err_badge(toast, "!LOW SD");
+        } else {
+            osd_set_err_badge(toast, 0);
+        }
         set_badge("SAVED");
         write_status("ARMED", sc->path, sc->drive);
     } else {
         osd_show_toast(toast, TOAST_ERR, (uint32_t)rc, "GYROLOG SAVE ERROR!", OSD_COL_RED, CFG_TOAST_WARN_US);
+        osd_set_err_badge(toast, "!GYR ERR");
         set_badge("SAVE ERR");
         write_status("SAVE_ERR", sc->path, sc->drive);
     }
@@ -1184,11 +1271,14 @@ static void gyro5_worker_body(void) {
         uint32_t gb = ST->last_free_mb >> 10;
         if (gb > 0u) fmt_toast_num(rmsg, "GYROLOG READY ", gb, "GB");
         else fmt_toast_num(rmsg, "GYROLOG READY ", ST->last_free_mb, "MB");
+        int is_low = (ST->last_free_mb < CFG_WARN_FREE_MB);
         osd_show_toast(&toast, TOAST_ARMED, ST->last_free_mb, rmsg,
-                       (ST->last_free_mb < CFG_WARN_FREE_MB) ? OSD_COL_RED : OSD_COL_GREEN,
-                       CFG_TOAST_OK_US);
+                       is_low ? OSD_COL_RED : OSD_COL_GREEN,
+                       is_low ? CFG_TOAST_WARN_US : CFG_TOAST_OK_US);
+        if (is_low) osd_set_err_badge(&toast, (ST->last_free_mb < CFG_MIN_FREE_MB) ? "!SD FULL" : "!LOW SD");
     } else {
         osd_show_toast(&toast, TOAST_NO_CARD, 0, "GYROLOG: NO SD CARD!", OSD_COL_RED, CFG_TOAST_WARN_US);
+        osd_set_err_badge(&toast, "!NO SD");
     }
     set_badge(init_drv ? "ARMED" : "NO SD");
     write_status(init_drv ? "ARMED" : "NO_CARD", "none", init_drv);
@@ -1311,6 +1401,7 @@ static void gyro5_worker_body(void) {
         (void)stream_end_clip(&fsys, &clip, &toast, 3u /* MOD_OFF */);
     }
     if (ST->toast_active) osd_render_toast(&toast, 1);
+    osd_set_err_badge(&toast, 0);
 
     pcache_close(&pc);
     set_badge("OFF");

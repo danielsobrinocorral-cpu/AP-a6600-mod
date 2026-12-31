@@ -152,6 +152,7 @@ def run_v5_scenario(
     OSD_B_VA = 0x50100000
     OSD_SZ = 0x00096000
     osd_max_nonzero = [0]
+    osd_mid_badge_nz = [0]
     if mock_osd:
         mu.mem_map(OSD_A_VA, OSD_SZ)
         mu.mem_map(OSD_B_VA, OSD_SZ)
@@ -382,6 +383,15 @@ def run_v5_scenario(
                 nz = sum(1 for i in range(0, len(raw_a), 2) if raw_a[i] or raw_a[i + 1])
                 if nz > osd_max_nonzero[0]:
                     osd_max_nonzero[0] = nz
+                # Also sample top-right persistent corner badge region (y=8..30, x=516..628)
+                if tick[0] >= 4:
+                    bnz = 0
+                    for y in range(8, 30):
+                        row = raw_a[y * 640 * 2 : (y + 1) * 640 * 2]
+                        for x in range(516, 628):
+                            if row[x * 2] or row[x * 2 + 1]:
+                                bnz += 1
+                    osd_mid_badge_nz[0] = bnz
             clock_ns[0] += 20_000_000  # +20 ms per step (50 Hz!)
             idx = tick[0]
             tick[0] += 1
@@ -444,6 +454,7 @@ def run_v5_scenario(
         "osd_a": st_words[24],
         "osd_b": st_words[25],
         "osd_max_nonzero": osd_max_nonzero[0],
+        "osd_mid_badge_nz": osd_mid_badge_nz[0],
         "osd_final_nz": osd_final_nz,
     }
 
@@ -551,9 +562,19 @@ def main() -> int:
     assert r7["osd_a"] == 0x50000000 and r7["osd_b"] == 0x50100000, f"OSD discovery failed: {r7}"
     assert r7["osd_max_nonzero"] >= 10000, f"Expected full 380x30 OSD toast pill drawn, got {r7['osd_max_nonzero']} px"
     assert r7["osd_final_nz"] == 0, f"Expected OSD pill cleanly erased to 0x0000, leftover={r7['osd_final_nz']}"
-    print(f"[PASS 7/7] Floating OSD toast PASS (640x480 /dev/stream discovered, {r7['osd_max_nonzero']} px drawn, cleanly erased to 0)")
+    print(f"[PASS 7/8] Floating OSD toast PASS (640x480 /dev/stream discovered, {r7['osd_max_nonzero']} px drawn, cleanly erased to 0)")
 
-    print("ALL 7/7 GYROLOG V5 STREAMING ON-CARD + OSD TOAST UNICORN TESTS PASSED!")
+    # 8. Persistent small red corner error badge: stays visible after 6s banner expires, cleans up on MOD OFF!
+    r8 = run_v5_scenario(
+        mock_osd=True,
+        free_mb=12,  # < 32 MiB triggers !SD FULL banner + persistent top-right corner badge!
+        schedule=[{"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0}, {"stop_mod": True}],
+    )
+    assert r8["osd_mid_badge_nz"] == 112 * 22, f"Expected persistent 112x22 corner badge, got {r8['osd_mid_badge_nz']} px"
+    assert r8["osd_final_nz"] == 0, f"Expected corner badge cleanly erased on MOD OFF, leftover={r8['osd_final_nz']}"
+    print(f"[PASS 8/8] Persistent red corner error badge PASS ({r8['osd_mid_badge_nz']} px stayed lit after banner expired, cleanly erased on OFF)")
+
+    print("ALL 8/8 GYROLOG V5 STREAMING ON-CARD + OSD TOAST + ERROR BADGE UNICORN TESTS PASSED!")
     return 0
 
 
