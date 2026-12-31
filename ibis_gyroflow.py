@@ -40,6 +40,8 @@ import numpy as np
 
 MAGIC_V3 = b"REC3V1\n\x00"
 MAGIC_V4 = b"REC4V1\n\x00"
+MAGIC_V5 = b"REC5V1\n\x00"
+FOOTER_V5 = b"REC5END\n"
 
 GSCALE_OUT = 0.000250000
 SCALE_PITCH = -0.001320
@@ -51,8 +53,16 @@ APSC_WIDTH_MM = 23.5
 DEFAULT_PREROLL_S = 0.5665
 
 
+def _fnv1a_32(data: bytes) -> int:
+    h = 2166136261
+    for b in data:
+        h ^= b
+        h = (h * 16777619) & 0xFFFFFFFF
+    return h
+
+
 def load_rec_bin(path: Path) -> tuple[dict[str, Any], np.ndarray]:
-    """Load either REC3V1 or REC4V1 binary into a unified (header_dict, structured_array)."""
+    """Load REC3V1, REC4V1, or streaming REC5V1 (.R5) binary into (header_dict, structured_array)."""
     blob = path.read_bytes()
     if len(blob) < 64:
         raise ValueError(f"File too small: {path} ({len(blob)} B)")
@@ -114,6 +124,66 @@ def load_rec_bin(path: Path) -> tuple[dict[str, Any], np.ndarray]:
             "stop_reason": stop_map.get(stop_code, str(stop_code)),
             "pre_rec_gyro": {"gx": int(vals[11]), "gy": int(vals[12]), "gz": int(vals[13]), "count": int(vals[14])},
             "payload_fnv32_hex": f"{vals[16]:08x}",
+        }
+    elif magic == MAGIC_V5:
+        ver, sample_bytes, clip_idx, t0_ms, flags, free_mb = struct.unpack_from("<6I", blob, 8)
+        pre_gx, pre_gy, pre_gz, pre_cnt, init_flen = struct.unpack_from("<3h2H", blob, 32)
+        hdr_fnv = struct.unpack_from("<I", blob, 60)[0]
+        if ver != 5 or sample_bytes != 28:
+            raise ValueError(f"REC5V1 header layout mismatch in {path}: ver={ver}, sb={sample_bytes}")
+        if _fnv1a_32(blob[:60]) != hdr_fnv:
+            raise ValueError(f"REC5V1 header checksum mismatch in {path}")
+
+        stop_map = {1: "REC_STOP", 3: "MOD_OFF", 4: "WRITE_ERR"}
+        has_footer = len(blob) >= 96 and blob[-32:-24] == FOOTER_V5
+        if has_footer:
+            tot_s, dur_us, ovf, fl_min, fl_max, stop_code, end_flags, pay_fnv = struct.unpack_from(
+                "<3I4HI", blob, len(blob) - 24
+            )
+            body_bytes = len(blob) - 96
+            if body_bytes != tot_s * 28:
+                raise ValueError(f"REC5V1 body size mismatch in {path}: {body_bytes} != {tot_s * 28}")
+            actual_fnv = _fnv1a_32(blob[64:-32])
+            if actual_fnv != pay_fnv:
+                raise ValueError(f"REC5V1 payload FNV mismatch in {path}: {actual_fnv:08x} != {pay_fnv:08x}")
+            samples = int(tot_s)
+            partial = False
+            flags = end_flags
+            fnv_hex = f"{pay_fnv:08x}"
+            stop_reason = stop_map.get(stop_code, str(stop_code))
+        else:
+            # Power-loss partial recovery: read all complete 28-byte samples already flushed to SD!
+            samples = (len(blob) - 64) // 28
+            arr_tmp = np.frombuffer(blob, dtype=dt, count=samples, offset=64)
+            dur_us = int(arr_tmp["dt_us"][-1]) if samples > 0 else 0
+            ovf = 0
+            fl_nz = arr_tmp["flen_01mm"][arr_tmp["flen_01mm"] > 0] if samples > 0 else np.array([], dtype=np.uint16)
+            fl_min = int(fl_nz.min()) if len(fl_nz) else int(init_flen)
+            fl_max = int(fl_nz.max()) if len(fl_nz) else int(init_flen)
+            partial = True
+            fnv_hex = f"{_fnv1a_32(blob[64:64 + samples * 28]):08x}"
+            stop_reason = "PARTIAL_POWER_LOSS"
+
+        hdr = {
+            "format": "REC5V1",
+            "clip_idx": int(clip_idx),
+            "samples": samples,
+            "duration_us": int(dur_us),
+            "wait_rec_us": 0,
+            "session_t0_ms": int(t0_ms),
+            "ring_overflows": int(ovf),
+            "poll_wakeups": 0,
+            "flen_min_mm": round(fl_min / 10.0, 1),
+            "flen_max_mm": round(fl_max / 10.0, 1),
+            "ibis_en": int(flags & 1),
+            "ibis_oss_mode": int((flags >> 1) & 7),
+            "lens_manual": int((flags >> 4) & 1),
+            "low_space_warn": bool((flags >> 5) & 1),
+            "free_mb_start": int(free_mb),
+            "partial_recovery": partial,
+            "stop_reason": stop_reason,
+            "pre_rec_gyro": {"gx": int(pre_gx), "gy": int(pre_gy), "gz": int(pre_gz), "count": int(pre_cnt)},
+            "payload_fnv32_hex": fnv_hex,
         }
     else:
         raise ValueError(f"Unknown magic in {path}: {magic!r}")
@@ -557,7 +627,7 @@ def export_ibis_gcsv(
     bx, by, bz, ascale, ascale_src = quiet_window_stats(arr)
 
     if prefix is None:
-        prefix = f"clip_{hdr['clip_idx']:02d}" if hdr["format"] == "REC4V1" else bin_path.stem
+        prefix = f"clip_{hdr['clip_idx']:02d}" if hdr["format"] in ("REC4V1", "REC5V1") else bin_path.stem
 
     flen = arr["flen_01mm"].astype(np.float64) / 10.0
     if manual_focal_mm is not None and manual_focal_mm > 0:

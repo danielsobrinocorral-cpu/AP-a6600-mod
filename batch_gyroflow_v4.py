@@ -140,7 +140,16 @@ def process_session(
     out = out_dir if out_dir is not None else (session_dir / "exports")
     out.mkdir(parents=True, exist_ok=True)
 
-    bin_files = sorted(session_dir.glob("c*.bin"))
+    bin_files = sorted(list(session_dir.glob("c*.bin")) + list(session_dir.glob("G*.R5")) + list(session_dir.glob("g*.r5")))
+    # Deduplicate on case-insensitive filesystems (Windows)
+    seen_p: set[str] = set()
+    uniq_bins: list[Path] = []
+    for bf in bin_files:
+        k = str(bf.resolve()).lower()
+        if k not in seen_p:
+            seen_p.add(k)
+            uniq_bins.append(bf)
+    bin_files = uniq_bins
     gyro_clips: list[dict[str, Any]] = []
     for bf in bin_files:
         hdr, arr = load_rec_bin(bf)
