@@ -294,8 +294,16 @@ def analyze_ibis(
     }
 
 
+def _parabolic_peak(v_prev: float, v_curr: float, v_next: float) -> float:
+    denom = v_prev - 2.0 * v_curr + v_next
+    if abs(denom) < 1e-12:
+        return 0.0
+    delta = 0.5 * (v_prev - v_next) / denom
+    return float(np.clip(delta, -0.5, 0.5))
+
+
 def _phase_corr_shift(prev_gray: np.ndarray, cur_gray: np.ndarray, window: np.ndarray) -> tuple[float, float, float]:
-    """2D FFT phase correlation shift (dx_px, dy_px, peak_confidence)."""
+    """2D FFT phase correlation shift with parabolic sub-pixel refinement (dx_px, dy_px, peak_conf)."""
     f0 = np.fft.rfft2((prev_gray - prev_gray.mean()) * window)
     f1 = np.fft.rfft2((cur_gray - cur_gray.mean()) * window)
     cross = f0 * np.conj(f1)
@@ -305,8 +313,10 @@ def _phase_corr_shift(prev_gray: np.ndarray, cur_gray: np.ndarray, window: np.nd
     peak_idx = int(np.argmax(cc))
     py, px = divmod(peak_idx, prev_gray.shape[1])
     h, w = prev_gray.shape
-    dy = float(py - h if py > h // 2 else py)
-    dx = float(px - w if px > w // 2 else px)
+    sub_y = _parabolic_peak(float(cc[(py - 1) % h, px]), float(cc[py, px]), float(cc[(py + 1) % h, px]))
+    sub_x = _parabolic_peak(float(cc[py, (px - 1) % w]), float(cc[py, px]), float(cc[py, (px + 1) % w]))
+    dy = float((py - h if py > h // 2 else py) + sub_y)
+    dx = float((px - w if px > w // 2 else px) + sub_x)
     conf = float(cc[py, px])
     return dx, dy, conf
 
@@ -365,6 +375,44 @@ def _fit_ols_r2(X: np.ndarray, y: np.ndarray, mask: np.ndarray) -> tuple[np.ndar
     return coef, round(r2, 4)
 
 
+def _best_sync_offset_s(
+    t_s: np.ndarray,
+    wx: np.ndarray,
+    wy: np.ndarray,
+    flen: np.ndarray,
+    flow: dict[str, Any],
+    init_offset_s: float,
+) -> float:
+    fps = flow["fps"]
+    n_pairs = len(flow["dx_px"])
+    base_t = (np.arange(n_pairs, dtype=np.float64) + 0.5) / fps
+
+    def score(off: float) -> float:
+        tm = base_t + off
+        m = (tm >= t_s[0] + 0.05) & (tm <= t_s[-1] - 0.05) & (flow["conf"] > 0.05)
+        if int(np.sum(m)) < 25:
+            return -1.0
+        fv = np.interp(tm, t_s, flen)
+        fpx = flow["work_w"] * fv / APSC_WIDTH_MM
+        vy = (flow["dx_px"] / fpx) * fps
+        vp = (flow["dy_px"] / fpx) * fps
+        _, r2y = _fit_ols_r2(np.column_stack([np.interp(tm, t_s, wy), np.ones(n_pairs)]), vy, m)
+        _, r2p = _fit_ols_r2(np.column_stack([np.interp(tm, t_s, wx), np.ones(n_pairs)]), vp, m)
+        return r2y + r2p
+
+    best_off = float(init_offset_s)
+    best_sc = score(best_off)
+    for off in np.arange(max(0.0, init_offset_s - 0.25), init_offset_s + 0.255, 0.015):
+        sc = score(float(off))
+        if sc > best_sc:
+            best_sc, best_off = sc, float(off)
+    for off in np.arange(max(0.0, best_off - 0.020), best_off + 0.021, 0.002):
+        sc = score(float(off))
+        if sc > best_sc:
+            best_sc, best_off = sc, float(off)
+    return round(best_off, 4)
+
+
 def calibrate_ibis_from_video(
     bin_path: Path,
     video_path: Path,
@@ -388,15 +436,22 @@ def calibrate_ibis_from_video(
     elif float(np.max(flen)) <= 0.5:
         raise ValueError("No focal length in capture; pass --manual-focal-mm <mm> (e.g. 23.0).")
 
+    ix_raw = arr["ibis_x"].astype(np.float64)
+    iy_raw = arr["ibis_y"].astype(np.float64)
+    ix_ptp_um = float((ix_raw.max() - ix_raw.min()) * IBIS_MM_PER_LSB * 1000.0)
+    iy_ptp_um = float((iy_raw.max() - iy_raw.min()) * IBIS_MM_PER_LSB * 1000.0)
+    ibis_active_enough = (hdr["ibis_en"] == 1) and (max(ix_ptp_um, iy_ptp_um) >= 25.0)
+
     _, _, w_iy, w_ix, _ = compute_ibis_angle_rates(
-        t_s, arr["ibis_x"].astype(np.float64), arr["ibis_y"].astype(np.float64),
+        t_s, ix_raw, iy_raw,
         arr["hall_l"].astype(np.float64), arr["hall_r"].astype(np.float64), flen,
     )
 
     flow = extract_video_angular_rates(video_path)
     fps = flow["fps"]
     n_pairs = len(flow["dx_px"])
-    t_mid_imu = (np.arange(n_pairs, dtype=np.float64) + 0.5) / fps + float(offset_s)
+    best_offset_s = _best_sync_offset_s(t_s, wx, wy, flen, flow, offset_s)
+    t_mid_imu = (np.arange(n_pairs, dtype=np.float64) + 0.5) / fps + best_offset_s
     valid = (t_mid_imu >= t_s[0] + 0.05) & (t_mid_imu <= t_s[-1] - 0.05) & (flow["conf"] > 0.05)
     if int(np.sum(valid)) < 25:
         raise RuntimeError(f"Too few high-confidence optical flow pairs ({int(np.sum(valid))}) for calibration.")
@@ -418,16 +473,21 @@ def calibrate_ibis_from_video(
     _, r2_pit_gyro = _fit_ols_r2(np.column_stack([wx_v, np.ones_like(wx_v)]), v_pitch, valid)
     coef_p, r2_pit_ibis = _fit_ols_r2(np.column_stack([wx_v, wix_v, wiy_v, np.ones_like(wx_v)]), v_pitch, valid)
 
-    # Normalize IBIS coupling relative to body-gyro gain so it applies cleanly in rad/s
+    # Normalize IBIS coupling relative to body-gyro gain; zero out if IBIS was OFF/inactive!
     gy_gain = float(coef_y[0]) if abs(coef_y[0]) > 1e-6 else 1.0
     gp_gain = float(coef_p[0]) if abs(coef_p[0]) > 1e-6 else 1.0
     profile = {
         "schema": "a6600_ibis_cal_v1",
-        "calibrated": True,
+        "calibrated": bool(ibis_active_enough),
+        "refusal_reason": None if ibis_active_enough else (
+            f"IBIS inactive in clip (ibis_en={hdr['ibis_en']}, ptp_um=({ix_ptp_um:.1f}, {iy_ptp_um:.1f}) < 25 um); "
+            "coupling zeroed to avoid noise overfitting."
+        ),
         "source_bin": str(bin_path),
         "source_video": str(video_path),
-        "offset_s_used": float(offset_s),
+        "offset_s_used": best_offset_s,
         "focal_length_mm_range": [round(float(flen.min()), 1), round(float(flen.max()), 1)],
+        "ibis_ptp_um": {"x": round(ix_ptp_um, 1), "y": round(iy_ptp_um, 1)},
         "ibis_mm_per_lsb": IBIS_MM_PER_LSB,
         "smooth_sigma_samples": 1.0,
         "fit_pairs": int(np.sum(valid)),
@@ -437,15 +497,13 @@ def calibrate_ibis_from_video(
             "pitch_gyro_only": r2_pit_gyro,
             "pitch_gyro_plus_ibis": r2_pit_ibis,
         },
-        # w_net_yaw   = wy + k_yaw_from_ix * w_ix + k_yaw_from_iy * w_iy
-        # w_net_pitch = wx + k_pit_from_ix * w_ix + k_pit_from_iy * w_iy
         "yaw_ibis_coupling": {
-            "k_from_ix": round(float(coef_y[1] / gy_gain), 4),
-            "k_from_iy": round(float(coef_y[2] / gy_gain), 4),
+            "k_from_ix": round(float(coef_y[1] / gy_gain), 4) if ibis_active_enough else 0.0,
+            "k_from_iy": round(float(coef_y[2] / gy_gain), 4) if ibis_active_enough else 0.0,
         },
         "pitch_ibis_coupling": {
-            "k_from_ix": round(float(coef_p[1] / gp_gain), 4),
-            "k_from_iy": round(float(coef_p[2] / gp_gain), 4),
+            "k_from_ix": round(float(coef_p[1] / gp_gain), 4) if ibis_active_enough else 0.0,
+            "k_from_iy": round(float(coef_p[2] / gp_gain), 4) if ibis_active_enough else 0.0,
         },
         "hall_roll_gain_rad_per_lsb": 0.0,
     }
