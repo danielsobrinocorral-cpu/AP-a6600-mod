@@ -5,25 +5,26 @@
   "calibration_lens": "Sniper 23mm f/1.2 (non-OSS, electronic 23.0 mm)",
   "calibration_date": "2026-12-31",
   "ibis_mm_per_lsb": 0.000183013916015625,
-  "effective_pitch_um_per_lsb": 0.2762,
-  "effective_yaw_um_per_lsb": 0.2293,
-  "smooth_sigma_samples": 0.8,
+  "effective_pitch_um_per_lsb": 0.3004,
+  "effective_yaw_um_per_lsb": 0.2709,
+  "smooth_sigma_samples": 0.0,
+  "interpolate_burst_samples": true,
   "lag_ms": 0.0,
-  "r2_verification_c0014": {
-    "pitch_gyro_only": 0.9697,
-    "pitch_gyro_plus_ibis": 0.9804,
-    "yaw_gyro_only": 0.9889,
-    "yaw_gyro_plus_ibis": 0.9897,
-    "c0015_ibis_off_pitch_baseline": 0.9803,
-    "gyroflow_autosync_raw_ibis_on": "FAILED (not enough tracks)",
-    "gyroflow_autosync_ibis_subtracted": "LOCKED (-631.7 ms)"
+  "fft_to_gyroflow_offset_adjust_s": -0.0125,
+  "verification_c0014": {
+    "frozen_quiet_velocity_corr_pitch": 0.952,
+    "frozen_quiet_velocity_corr_yaw": 0.9439,
+    "render_jitter_broken_autosync_628ms": [1.34, 1.4],
+    "render_jitter_raw_566ms": [1.25, 1.46],
+    "render_jitter_ibis_v2_noHL_554ms": [0.98, 0.92],
+    "walk_pitch_jitter_ibis_v2_vs_ibis_off": [0.46, 0.56]
   },
   "yaw_ibis_coupling": {
     "k_from_ix": 0.0,
-    "k_from_iy": -1.253
+    "k_from_iy": -1.4803
   },
   "pitch_ibis_coupling": {
-    "k_from_ix": -1.509,
+    "k_from_ix": -1.6414,
     "k_from_iy": 0.0
   },
   "hall_roll_gain_rad_per_lsb": 0.0

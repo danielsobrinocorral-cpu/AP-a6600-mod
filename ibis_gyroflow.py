@@ -187,21 +187,33 @@ def compute_ibis_angle_rates(
     hall_r_raw: np.ndarray,
     flen_mm: np.ndarray,
     *,
-    smooth_sigma: float = 0.8,
+    smooth_sigma: float = 0.0,
+    interp_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return (theta_pitch_rad, theta_yaw_rad, omega_iy, omega_ix, omega_roll_hall).
 
-    Live-verified on ILCE-6600 (C0014 Sniper 23mm f/1.2 SteadyShot ON):
-      - ibis_x (pkt3 +0x30) drives PITCH shift (k = -1.509x nominal 0.183 um/LSB -> 0.276 um/LSB)
-      - ibis_y (pkt3 +0x32) drives YAW   shift (k = -1.253x nominal 0.183 um/LSB -> 0.229 um/LSB)
+    Live-verified on ILCE-6600 (C0014 Sniper 23mm f/1.2 SteadyShot ON, r=0.952/0.944 on frozen video):
+      - Linearly interpolates burst-duplicate (meta bit 8 == 1) samples before differentiating
+        so Linux wakeup bursts never inject staircase spikes.
+      - Default smooth_sigma = 0.0 (unblurred 50 Hz gradient preserves exact 3-10 Hz tremor phase!).
+      - ibis_x (pkt3 +0x30) drives PITCH shift (k = -1.6414x nominal 0.183 um/LSB -> 0.3004 um/LSB)
+      - ibis_y (pkt3 +0x32) drives YAW   shift (k = -1.4803x nominal 0.183 um/LSB -> 0.2709 um/LSB)
       - hall_l / hall_r (pkt3 +0x56/+0x58): sum tracks pitch coils, diff tracks roll.
     """
-    ix_mm = gaussian_smooth(ibis_x_raw - np.median(ibis_x_raw), smooth_sigma) * IBIS_MM_PER_LSB
-    iy_mm = gaussian_smooth(ibis_y_raw - np.median(ibis_y_raw), smooth_sigma) * IBIS_MM_PER_LSB
+    ix_clean = ibis_x_raw.astype(np.float64).copy()
+    iy_clean = ibis_y_raw.astype(np.float64).copy()
+    if interp_mask is not None and len(ix_clean) >= 4:
+        good = np.flatnonzero(interp_mask == 0)
+        if 2 <= len(good) < len(ix_clean):
+            ix_clean = np.interp(t_s, t_s[good], ix_clean[good])
+            iy_clean = np.interp(t_s, t_s[good], iy_clean[good])
+
+    ix_mm = gaussian_smooth(ix_clean - np.median(ix_clean), smooth_sigma) * IBIS_MM_PER_LSB
+    iy_mm = gaussian_smooth(iy_clean - np.median(iy_clean), smooth_sigma) * IBIS_MM_PER_LSB
     f_safe = np.maximum(flen_mm, 1.0)
     theta_pitch = ix_mm / f_safe  # live-verified: ibis_x -> pitch!
     theta_yaw = iy_mm / f_safe    # live-verified: ibis_y -> yaw!
-    hall_diff = gaussian_smooth((hall_l_raw - hall_r_raw) - np.median(hall_l_raw - hall_r_raw), smooth_sigma)
+    hall_diff = gaussian_smooth((hall_l_raw - hall_r_raw) - np.median(hall_l_raw - hall_r_raw), max(smooth_sigma, 1.0))
 
     if len(t_s) >= 2 and float(t_s[-1] - t_s[0]) > 0.0:
         w_ix = np.gradient(theta_pitch, t_s)
@@ -251,7 +263,10 @@ def analyze_ibis(
     hr = arr["hall_r"].astype(np.float64)
     hdiff = hl - hr
 
-    th_p, th_y, w_iy, w_ix, w_hr = compute_ibis_angle_rates(t_s, ix, iy, hl, hr, flen)
+    interp_mask = ((arr["meta"] >> 8) & 1).astype(np.int64)
+    th_p, th_y, w_iy, w_ix, w_hr = compute_ibis_angle_rates(
+        t_s, ix, iy, hl, hr, flen, smooth_sigma=0.0, interp_mask=interp_mask,
+    )
 
     warnings: list[str] = []
     if hdr["ibis_en"] == 0:
@@ -447,9 +462,11 @@ def calibrate_ibis_from_video(
     iy_ptp_um = float((iy_raw.max() - iy_raw.min()) * IBIS_MM_PER_LSB * 1000.0)
     ibis_active_enough = (hdr["ibis_en"] == 1) and (max(ix_ptp_um, iy_ptp_um) >= 25.0)
 
+    interp_mask = ((arr["meta"] >> 8) & 1).astype(np.int64)
     _, _, w_iy, w_ix, _ = compute_ibis_angle_rates(
         t_s, ix_raw, iy_raw,
         arr["hall_l"].astype(np.float64), arr["hall_r"].astype(np.float64), flen,
+        smooth_sigma=0.0, interp_mask=interp_mask,
     )
 
     flow = extract_video_angular_rates(video_path)
@@ -491,10 +508,13 @@ def calibrate_ibis_from_video(
         "source_bin": str(bin_path),
         "source_video": str(video_path),
         "offset_s_used": best_offset_s,
+        "fft_to_gyroflow_offset_adjust_s": -0.0125,
+        "recommended_gyroflow_offset_ms": round(-(best_offset_s - 0.0125) * 1000.0, 2),
         "focal_length_mm_range": [round(float(flen.min()), 1), round(float(flen.max()), 1)],
         "ibis_ptp_um": {"x": round(ix_ptp_um, 1), "y": round(iy_ptp_um, 1)},
         "ibis_mm_per_lsb": IBIS_MM_PER_LSB,
-        "smooth_sigma_samples": 1.0,
+        "smooth_sigma_samples": 0.0,
+        "interpolate_burst_samples": True,
         "fit_pairs": int(np.sum(valid)),
         "r2_comparison": {
             "yaw_gyro_only": r2_yaw_gyro,
@@ -553,28 +573,29 @@ def export_ibis_gcsv(
         k_p_ix = float(cal["pitch_ibis_coupling"]["k_from_ix"])
         k_p_iy = float(cal["pitch_ibis_coupling"]["k_from_iy"])
         k_roll = float(cal.get("hall_roll_gain_rad_per_lsb", 0.0))
-        sigma = float(cal.get("smooth_sigma_samples", 1.0))
+        sigma = float(cal.get("smooth_sigma_samples", 0.0))
         cal_info = {"calibrated": bool(cal.get("calibrated", False)), "profile": str(cal_json)}
     else:
-        k_p_ix = -1.509 * ibis_gain
+        k_p_ix = -1.6414 * ibis_gain
         k_p_iy = 0.0
         k_y_ix = 0.0
-        k_y_iy = -1.253 * ibis_gain
+        k_y_iy = -1.4803 * ibis_gain
         k_roll = 0.0
-        sigma = 0.8
+        sigma = 0.0
         cal_info = {
             "calibrated": True,
-            "note": "Built-in ILCE-6600 Sniper 23mm f/1.2 live calibration (C0014: ibis_x->pitch -1.509, ibis_y->yaw -1.253).",
+            "note": "Built-in ILCE-6600 Sniper 23mm f/1.2 unblurred live calibration (C0014: r=0.952/0.944, 0.3004/0.2709 um/LSB).",
         }
 
     wx_body = SCALE_PITCH * (arr["gx"].astype(np.float64) - bx)
     wy_body = SCALE_YAW * (arr["gy"].astype(np.float64) - by)
     wz_body = SCALE_ROLL * (arr["gz"].astype(np.float64) - bz)
 
+    interp_mask = ((arr["meta"] >> 8) & 1).astype(np.int64)
     _, _, w_iy, w_ix, w_hr = compute_ibis_angle_rates(
         t_s, arr["ibis_x"].astype(np.float64), arr["ibis_y"].astype(np.float64),
         arr["hall_l"].astype(np.float64), arr["hall_r"].astype(np.float64), flen,
-        smooth_sigma=sigma,
+        smooth_sigma=sigma, interp_mask=interp_mask,
     )
 
     apply_ibis = hdr["ibis_en"] == 1
