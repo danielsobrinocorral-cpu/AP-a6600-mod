@@ -63,3 +63,12 @@ Single source of truth for all **live-verified** physical RAM addresses, sensor 
   - Export project with `--export-project 3` (embeds `file_metadata` as `base91(zlib(CBOR))`).
   - Decode CBOR map, populate `lens_positions` (`{vid_us: fl_mm}`) and `lens_params` (`{vid_us: {"focal_length": fl_mm, ...}}`) shifted by exact autosync offset (`-566 ms`), add `calibration_data.interpolations` (`18, 24, 35, 50, 70, 105 mm`), re-encode CBOR → zlib → base91, and clear `gyro_source.filepath = ""`.
   - Verified live on `C0013.MP4`: Gyroflow tracks `18.0 → 21.0 → 28.0 → 34.0 → 26.0 → 18.0 mm` frame-by-frame!
+
+---
+
+## 4. Live-Verified OSD Display Buffers (`38114_05.2021081001`, `osd_probe_run1`)
+
+Captured 100% read-only inside `im.elf` (`PID 149`) across USB / Menu / Live View / Movie REC (`REC=0 -> 1`):
+- **Menu / USB (`SNAP 1..3`):** Two `0x96000` (`640×480` RGBA4444) `/dev/stream` buffers mapped (`off=0x23a80000` + `off=0x23b16000`), plus two `0x81000` `/dev/stream` buffers (`off=0x23c30000` + `off=0x23cb0000`).
+- **Live View & Movie REC (`SNAP 4..5`):** Sony **UNMAPS `off=0x23a80000` completely** and switches the active `0x96000` (`640×480` RGBA4444) plane to **single-buffered ESRAM `/dev/mem` (`off=0xfe33a000`)**!
+- **Mandatory Safety Rule:** NEVER cache an OSD VA across Menu → Live View → Movie mode switches! Always re-scan `/proc/self/maps` right before every draw (`osd_refresh_live_surfaces()`) AND always finish `Fsys_WriteAndFlush` + `Fsys_Close` + `Fsys_Stat` before drawing any post-REC toast!

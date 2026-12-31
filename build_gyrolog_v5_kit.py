@@ -541,7 +541,79 @@ static void osd_draw_err_badge_to(uint32_t fb_va, const char *tag, int clear) {
     }
 }
 
+/* ---- Re-verify live OSD mapping from /proc/self/maps right before EVERY draw!
+ * Live-verified on ILCE-6600 (38114_05.2021081001, osd_probe_run1):
+ *   Menu mode      : 2x 0x96000 /dev/stream (off=23a80000 + off=23b16000)
+ *   LiveView/Movie : 23a80000 is UNMAPPED! 23b16000 becomes 0x96000 /dev/mem (off=fe33a000 ESRAM).
+ * Therefore NEVER cache an OSD VA across mode switches: always re-scan /proc/self/maps
+ * right before drawing or erasing so writing to an unmapped page is impossible! */
+static uint32_t parse_hex(const char *s, uint32_t *pos, uint32_t len);
+static int line_contains(const char *s, uint32_t len, const char *needle);
+
+static void osd_refresh_live_surfaces(void) {
+    ST->osd_a = 0u;
+    ST->osd_b = 0u;
+    ST->osd_w = 0u;
+    ST->osd_h = 0u;
+    ST->osd_stride_px = 0u;
+
+    int fd = sc3(SYS_open, (int)"/proc/self/maps", O_RDONLY, 0);
+    if (fd < 0) return;
+
+    char buf[2048];
+    uint32_t fill = 0u;
+    uint32_t a96 = 0u, b96 = 0u;
+    uint32_t a78 = 0u, b78 = 0u;
+    uint32_t a6a = 0u, b6a = 0u;
+
+    for (;;) {
+        int r = sc3(SYS_read, fd, (int)(buf + fill), (int)(sizeof(buf) - 1u - fill));
+        if (r <= 0) break;
+        fill += (uint32_t)r;
+        buf[fill] = 0;
+
+        uint32_t pos = 0u;
+        for (uint32_t i = 0u; i < fill; i++) {
+            if (buf[i] != '\n') continue;
+            const char *ln = buf + pos;
+            uint32_t ll = i - pos;
+            pos = i + 1u;
+
+            if (!line_contains(ln, ll, "/dev/stream") && !line_contains(ln, ll, "/dev/mem")) continue;
+            uint32_t q = 0u;
+            uint32_t start = parse_hex(ln, &q, ll);
+            if (q < ll && ln[q] == '-') q++;
+            uint32_t end = parse_hex(ln, &q, ll);
+            while (q < ll && ln[q] == ' ') q++;
+            if (q + 4u > ll) continue;
+            if (ln[q] != 'r' || ln[q + 1u] != 'w' || ln[q + 3u] != 's') continue;
+            uint32_t sz = (end > start) ? (end - start) : 0u;
+
+            if (sz == OSD_96K_BYTES) {
+                if (!a96) a96 = start; else if (!b96 && start != a96) b96 = start;
+            } else if (sz == OSD_78K_BYTES) {
+                if (!a78) a78 = start; else if (!b78 && start != a78) b78 = start;
+            } else if (sz == OSD_6A4_BYTES || sz == OSD_6B0_BYTES) {
+                if (!a6a) a6a = start; else if (!b6a && start != a6a) b6a = start;
+            }
+        }
+        if (pos == 0u && fill == sizeof(buf) - 1u) {
+            fill = 0u;
+        } else {
+            uint32_t rem = fill - pos;
+            for (uint32_t i = 0u; i < rem; i++) buf[i] = buf[pos + i];
+            fill = rem;
+        }
+    }
+    sc1(SYS_close, fd);
+
+    if (a96) { ST->osd_a = a96; ST->osd_b = b96; ST->osd_w = 640u; ST->osd_h = 480u; ST->osd_stride_px = 640u; }
+    else if (a78) { ST->osd_a = a78; ST->osd_b = b78; ST->osd_w = 640u; ST->osd_h = 384u; ST->osd_stride_px = 640u; }
+    else if (a6a) { ST->osd_a = a6a; ST->osd_b = b6a; ST->osd_w = 532u; ST->osd_h = 400u; ST->osd_stride_px = 544u; }
+}
+
 static void osd_render_err_badge(const osd_toast_t *t, int clear) {
+    osd_refresh_live_surfaces();
     if (!ST->osd_a) return;
     osd_draw_err_badge_to(ST->osd_a, t ? t->err_tag : 0, clear);
     if (ST->osd_b && ST->osd_b != ST->osd_a) {
@@ -567,7 +639,11 @@ static void osd_set_err_badge(osd_toast_t *t, const char *tag) {
 }
 
 static void osd_render_toast(const osd_toast_t *t, int clear) {
-    if (!ST->osd_a) return;
+    osd_refresh_live_surfaces();
+    if (!ST->osd_a) {
+        if (clear) ST->toast_active = 0u;
+        return;
+    }
     osd_draw_pill_to(ST->osd_a, t ? t->text : 0, t ? t->accent : 0u, clear);
     if (ST->osd_b && ST->osd_b != ST->osd_a) {
         osd_draw_pill_to(ST->osd_b, t ? t->text : 0, t ? t->accent : 0u, clear);
@@ -1103,11 +1179,8 @@ static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast
 
 static int stream_end_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast_t *toast, uint16_t stop_reason) {
     if (!sc->open) return 0;
-    {
-        char smsg[32];
-        fmt_toast_clip(smsg, "SAVING ", sc->clip_idx);
-        osd_show_toast(toast, TOAST_SAVING, sc->clip_idx, smsg, OSD_COL_ORANGE, CFG_TOAST_OK_US);
-    }
+    /* SAFETY RULE: ALWAYS flush, write footer, close, and Fsys_Stat-verify the SD file FIRST
+     * before EVER touching the display OSD! */
     set_badge("SAVING");
 
     int rc = stream_flush_buf(api, sc, 1);

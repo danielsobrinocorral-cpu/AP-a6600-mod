@@ -85,6 +85,7 @@ def run_v5_scenario(
     mount_flash_b: bool = True,
     free_mb: int = 4096,
     mock_osd: bool = False,
+    unmap_osd_a_on_rec: bool = False,
     preexisting_files: dict[str, bytes] | None = None,
     schedule: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -153,19 +154,26 @@ def run_v5_scenario(
     OSD_SZ = 0x00096000
     osd_max_nonzero = [0]
     osd_mid_badge_nz = [0]
+    osd_a_unmapped = [False]
     if mock_osd:
         mu.mem_map(OSD_A_VA, OSD_SZ)
         mu.mem_map(OSD_B_VA, OSD_SZ)
 
     linux_files: dict[str, bytearray] = {}
-    maps_lines = [
-        f"{FSYS_RX_BIAS:08x}-{FSYS_RX_BIAS + 0x62000:08x} r-xp 00000000 b3:01 123 /usr/lib/libInfraFsys.so\n",
-        f"{FSYS_RW_BIAS + 0x6A000:08x}-{FSYS_RW_BIAS + 0xB2000:08x} rw-p 00062000 b3:01 123 /usr/lib/libInfraFsys.so\n",
-    ]
-    if mock_osd:
-        maps_lines.append(f"{OSD_A_VA:08x}-{OSD_A_VA + OSD_SZ:08x} rw-s 23a80000 00:05 456 /dev/stream\n")
-        maps_lines.append(f"{OSD_B_VA:08x}-{OSD_B_VA + OSD_SZ:08x} rw-s 23b16000 00:05 456 /dev/stream\n")
-    maps_text = "".join(maps_lines).encode("ascii")
+
+    def current_maps_bytes() -> bytes:
+        lines = [
+            f"{FSYS_RX_BIAS:08x}-{FSYS_RX_BIAS + 0x62000:08x} r-xp 00000000 b3:01 123 /usr/lib/libInfraFsys.so\n",
+            f"{FSYS_RW_BIAS + 0x6A000:08x}-{FSYS_RW_BIAS + 0xB2000:08x} rw-p 00062000 b3:01 123 /usr/lib/libInfraFsys.so\n",
+        ]
+        if mock_osd:
+            if not osd_a_unmapped[0]:
+                lines.append(f"{OSD_A_VA:08x}-{OSD_A_VA + OSD_SZ:08x} rw-s 23a80000 00:05 456 /dev/stream\n")
+                lines.append(f"{OSD_B_VA:08x}-{OSD_B_VA + OSD_SZ:08x} rw-s 23b16000 00:05 456 /dev/stream\n")
+            else:
+                # Exact live ILCE-6600 SNAP=4/5 behavior: 23a80000 UNMAPPED, 0x96000 ESRAM off=fe33a000 mapped!
+                lines.append(f"{OSD_B_VA:08x}-{OSD_B_VA + OSD_SZ:08x} rw-s fe33a000 00:05 456 /dev/mem\n")
+        return "".join(lines).encode("ascii")
     open_fds: dict[int, dict[str, Any]] = {}
     next_fd = 10
     heap_ptr = HEAP_BASE
@@ -319,7 +327,8 @@ def run_v5_scenario(
                 uc.reg_write(UC_ARM_REG_R0, fd)
             elif path == "/proc/self/maps":
                 fd = next_fd; next_fd += 1
-                open_fds[fd] = {"kind": "buf", "data": maps_text, "pos": 0}
+                fds_data = current_maps_bytes()
+                open_fds[fd] = {"kind": "buf", "data": fds_data, "pos": 0}
                 uc.reg_write(UC_ARM_REG_R0, fd)
             elif path.startswith("/tmp_bt/"):
                 fd = next_fd; next_fd += 1
@@ -378,8 +387,9 @@ def run_v5_scenario(
             uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 162:  # nanosleep -> advance synthetic camera timeline
             if mock_osd:
-                # Sample non-zero pixel count in OSD surface A before advancing
-                raw_a = bytes(mu.mem_read(OSD_A_VA, 640 * 70 * 2))
+                # Sample non-zero pixel count in live OSD surface (B if A unmapped!)
+                src_va = OSD_B_VA if osd_a_unmapped[0] else OSD_A_VA
+                raw_a = bytes(mu.mem_read(src_va, 640 * 70 * 2))
                 nz = sum(1 for i in range(0, len(raw_a), 2) if raw_a[i] or raw_a[i + 1])
                 if nz > osd_max_nonzero[0]:
                     osd_max_nonzero[0] = nz
@@ -397,6 +407,10 @@ def run_v5_scenario(
             tick[0] += 1
             if idx < len(sched):
                 ev = sched[idx]
+                if unmap_osd_a_on_rec and ev.get("rec") == 1 and not osd_a_unmapped[0]:
+                    # Physically unmap OSD_A_VA inside Unicorn -> ANY stale write causes immediate UC_ERR_WRITE_UNMAPPED!
+                    mu.mem_unmap(OSD_A_VA, OSD_SZ)
+                    osd_a_unmapped[0] = True
                 if "rec" in ev:
                     hw["rec"] = ev["rec"]
                 if "ibis_en" in ev:
@@ -438,10 +452,11 @@ def run_v5_scenario(
     st_words = struct.unpack("<28I", bytes(mu.mem_read(bss_va, 112)))
     osd_final_nz = 0
     if mock_osd:
-        raw_a = bytes(mu.mem_read(OSD_A_VA, OSD_SZ))
+        if not osd_a_unmapped[0]:
+            raw_a = bytes(mu.mem_read(OSD_A_VA, OSD_SZ))
+            osd_final_nz += sum(1 for i in range(0, len(raw_a), 2) if raw_a[i] or raw_a[i + 1])
         raw_b = bytes(mu.mem_read(OSD_B_VA, OSD_SZ))
-        osd_final_nz = sum(1 for i in range(0, len(raw_a), 2) if raw_a[i] or raw_a[i + 1]) + \
-                       sum(1 for i in range(0, len(raw_b), 2) if raw_b[i] or raw_b[i + 1])
+        osd_final_nz += sum(1 for i in range(0, len(raw_b), 2) if raw_b[i] or raw_b[i + 1])
     return {
         "status_txt": status_txt,
         "sd_files": {k: bytes(v) for k, v in sd_files.items()},
@@ -549,20 +564,23 @@ def main() -> int:
         assert hp["partial_recovery"] is True and hp["samples"] == 8 and len(ap) == 8
         print(f"[PASS 6/7] Battery-pull power-loss partial recovery PASS ({hp['samples']} flushed samples rescued)")
 
-    # 7. Self-discovering floating OSD toast banner: draws RGBA4444 pill on /dev/stream & cleanly erases to 0x0000!
+    # 7. Exact live ILCE-6600 mode-switch survival test: starts in Menu (2x /dev/stream),
+    #    physically UNMAPS OSD_A on REC (leaving only ESRAM fe33a000), saves clip, draws SAVED pill, cleanly erases!
     r7 = run_v5_scenario(
         mock_osd=True,
+        unmap_osd_a_on_rec=True,
         schedule=[
-            {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0},  # 80 ms > 50 ms Unicorn toast timeout -> auto-erase!
+            {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0},  # READY toast drawn then cleanly erased
             {"rec": 1}, {"rec": 1, "step_ring": [(10, 20, 2000), (11, 21, 2001)]}, {"rec": 0},
-            {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0},  # SAVED toast drawn then cleanly auto-erased!
+            {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0},  # SAVED toast drawn on ESRAM then cleanly erased!
             {"stop_mod": True},
         ],
     )
-    assert r7["osd_a"] == 0x50000000 and r7["osd_b"] == 0x50100000, f"OSD discovery failed: {r7}"
+    assert r7["clips_saved"] == 1, f"Expected clip saved after OSD_A unmap, got {r7}"
+    assert r7["osd_a"] == 0x50100000 and r7["osd_b"] == 0, f"Expected dynamic switch to single ESRAM surface: {r7}"
     assert r7["osd_max_nonzero"] >= 10000, f"Expected full 380x30 OSD toast pill drawn, got {r7['osd_max_nonzero']} px"
     assert r7["osd_final_nz"] == 0, f"Expected OSD pill cleanly erased to 0x0000, leftover={r7['osd_final_nz']}"
-    print(f"[PASS 7/8] Floating OSD toast PASS (640x480 /dev/stream discovered, {r7['osd_max_nonzero']} px drawn, cleanly erased to 0)")
+    print(f"[PASS 7/8] Live Menu->Movie OSD_A unmap survival PASS (switched to ESRAM, 1 clip saved, {r7['osd_max_nonzero']} px drawn, cleanly erased)")
 
     # 8. Persistent small red corner error badge: stays visible after 6s banner expires, cleans up on MOD OFF!
     r8 = run_v5_scenario(
