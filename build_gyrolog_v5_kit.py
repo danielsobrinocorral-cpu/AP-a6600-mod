@@ -666,20 +666,62 @@ static void osd_show_toast(osd_toast_t *t, uint32_t code, uint32_t arg, const ch
     osd_render_toast(t, 0);
 }
 
+static int osd_pill_intact(uint32_t fb_va, uint16_t accent) {
+    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
+    if (!fb_va || w < 320u || h < 240u || stride < w) return 1;
+    uint32_t bw = (w >= 420u) ? 380u : (w - 32u);
+    uint32_t bx = (w - bw) >> 1;
+    uint32_t by = 32u;
+    const volatile uint16_t *fb = (const volatile uint16_t *)(uintptr_t)fb_va;
+    return (fb[by * stride + bx] == accent) && (fb[(by + 29u) * stride + (bx + bw - 1u)] == accent);
+}
+
+static int osd_err_badge_intact(uint32_t fb_va) {
+    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
+    if (!fb_va || w < 320u || h < 240u || stride < w) return 1;
+    uint32_t bw = 112u;
+    uint32_t bx = w - bw - 12u;
+    uint32_t by = 8u;
+    const volatile uint16_t *fb = (const volatile uint16_t *)(uintptr_t)fb_va;
+    return (fb[by * stride + bx] == OSD_COL_WHITE) && (fb[(by + 1u) * stride + (bx + 1u)] == OSD_COL_RED);
+}
+
 static void osd_tick_toast(osd_toast_t *t) {
     uint64_t now = mono_us();
+    int need_maps = (ST->toast_active && t->until_us != 0ULL) || t->err_badge_active;
+    if (!need_maps) return;
+
+    osd_refresh_live_surfaces();
+    if (!ST->osd_a) {
+        if (ST->toast_active && t->until_us != 0ULL && now >= t->until_us) {
+            t->until_us = 0ULL;
+            ST->toast_active = 0u;
+        }
+        return;
+    }
+
     if (ST->toast_active && t->until_us != 0ULL) {
         if (now >= t->until_us) {
             t->until_us = 0ULL;
-            osd_render_toast(t, 1);
-        } else if (now - t->last_draw_us >= 250000ULL) {
-            t->last_draw_us = now;
-            osd_render_toast(t, 0);
+            osd_draw_pill_to(ST->osd_a, 0, 0u, 1);
+            if (ST->osd_b && ST->osd_b != ST->osd_a) osd_draw_pill_to(ST->osd_b, 0, 0u, 1);
+            __asm__ volatile("dsb" ::: "memory");
+            ST->toast_active = 0u;
+        } else if (!osd_pill_intact(ST->osd_a, t->accent) ||
+                   (ST->osd_b && ST->osd_b != ST->osd_a && !osd_pill_intact(ST->osd_b, t->accent))) {
+            osd_draw_pill_to(ST->osd_a, t->text, t->accent, 0);
+            if (ST->osd_b && ST->osd_b != ST->osd_a) osd_draw_pill_to(ST->osd_b, t->text, t->accent, 0);
+            __asm__ volatile("dsb" ::: "memory");
         }
     }
-    if (t->err_badge_active && (now - t->last_err_draw_us >= 500000ULL)) {
-        t->last_err_draw_us = now;
-        osd_render_err_badge(t, 0);
+
+    if (t->err_badge_active) {
+        if (!osd_err_badge_intact(ST->osd_a) ||
+            (ST->osd_b && ST->osd_b != ST->osd_a && !osd_err_badge_intact(ST->osd_b))) {
+            osd_draw_err_badge_to(ST->osd_a, t->err_tag, 0);
+            if (ST->osd_b && ST->osd_b != ST->osd_a) osd_draw_err_badge_to(ST->osd_b, t->err_tag, 0);
+            __asm__ volatile("dsb" ::: "memory");
+        }
     }
 }
 
@@ -1387,7 +1429,7 @@ static void gyro5_worker_body(void) {
                     last_ring_idx = ridx;
                 }
                 osd_tick_toast(&toast);
-                sleep_ns(CFG_IDLE_POLL_NS);
+                sleep_ns((ST->toast_active || toast.err_badge_active) ? 10000000u : CFG_IDLE_POLL_NS);
                 continue;
             }
 
