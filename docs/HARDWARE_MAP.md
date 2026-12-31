@@ -28,13 +28,13 @@ Single source of truth for all **live-verified** physical RAM addresses, sensor 
 |---|---|---|---|---|
 | `MCU_PKT0_PA` | `0x040E4320` | `0x640E4320` | 128 B SPI packet 0 (same 4 KiB page `0x040E4000` as pkt1–4) | Run 6 |
 | `MCU_PKT1_PA` | `0x040E43A0` | `0x640E43A0` | `+0x5A` BE16 `ax_raw` (`-1g` upright), `+0x5C` BE16 `ay_raw`, `+0x5E` BE16 `az_raw` (`±2g` 3-axis accel) | Run 6, Phase A, Probe 1, v3 |
-| `MCU_PKT3_PA` | `0x040E44A0` | `0x640E44A0` | `+0x2A` BE16 `gx` (Pitch), `+0x2C` BE16 `gy` (Yaw), `+0x5C` BE16 `gz` (Roll, offset-binary `96..3854`, `±42°/s` cap), `+0x30/+0x32` BE16 IBIS Shift X/Y (`5997/32768 = 0.1830 µm/LSB`), `+0x56/+0x58` BE16 Roll Hall L/R | Runs 3–6, Phase A, Probe 1, v3 |
+| `MCU_PKT3_PA` | `0x040E44A0` | `0x640E44A0` | `+0x2A` BE16 `gx` (Pitch), `+0x2C` BE16 `gy` (Yaw), `+0x5C` BE16 `gz` (Roll, offset-binary `96..3854`, `±42°/s` cap), `+0x30` BE16 IBIS **Pitch** Shift (`~0.276 µm/LSB`, `k=-1.509×0.183`), `+0x32` BE16 IBIS **Yaw** Shift (`~0.229 µm/LSB`, `k=-1.253×0.183`), `+0x56/+0x58` BE16 Pitch/Roll Hall L/R (`sum`=Pitch coils, `diff`=Roll) | Runs 3–6, Phase A, Probe 1, v3, v4 (`C0014`) |
 | `RING_IDX_PA` | `0x0444E98A` | `0x6444E98A` | `uint16_t` (`0..15`), advances at crystal-exact **50.0000 Hz** (`19.99999 ms`) in PAL 25p (2× fps; 16 slots = 320 ms hardware buffer) | Runs 3–4, Probe 1, v3 |
 | `RING_16X10_PA` | `0x0444E992` | `0x6444E992` | 16 × 20 B native **LE16** slots: `+0x00` `gx`, `+0x02` `gy`, `+0x04` `gz`, `+0x06` `flen_mm`, `+0x08/+0x0A` cached IBIS X/Y (can zero in some modes — prefer `pkt3 +0x30/+0x32`), `+0x0E` rate/mode, `+0x10/+0x11` status | Runs 3–4, Probe 1, v3 |
 | `IMG_REC_FLAG_PA` | `0x0450C492` | `0x6450C492` | `uint8_t`: `0` in standby/menu/USB, flips cleanly `0 → 1` ~566 ms before video frame 0 on REC START, flips `1 → 0` on REC STOP | Probe 1 (`C0012`), v3 (`C0013`) |
 | `IMG_4K_FLAG_PA` | `0x0450C49A` | `0x6450C49A` | `uint8_t` Imager 4K thermal state flag | Probe 1 |
 | `IMG_MOV_THERM_PA` | `0x045BA140` | `0x645BA140` | Imager thermal timer struct (`+0x00` mode 0, `+0x10` mode 1) | Probe 1 |
-| `IBIS_CFG_PA` | `0x0434F454` | `0x6434F454` | `+0x00` `u32` IBIS enable (`0`=OFF, `1`=ON), `+0x20` `u32` OSS mode (`1`=OSS lens active), `+0x24` movie mode, `+0x38` lens mode, `+0x120` manual SteadyShot flen | Probe 1, v3 (`IBIS_EN=0` verified!) |
+| `IBIS_CFG_PA` | `0x0434F454` | `0x6434F454` | `+0x00` `u32` IBIS enable (`0`=OFF, `1`=ON), `+0x20` `u32` mode flag (reads `1` on both OSS and non-OSS electronic lenses — detect OSS via IBIS shift amplitude instead!), `+0x24` movie mode, `+0x38` lens mode, `+0x120` manual SteadyShot flen | Probe 1, v3, v4 (`C0014`/`C0015`) |
 | `LENS_MANUAL_PA` | `0x044C7988` | `0x644C7988` | `uint8_t`: `0` = electronic E-mount lens, `1` = manual/unmounted lens | Probe 1, v3 |
 | `LENS_FLEN_PA` | `0x04453F98` | `0x64453F98` | `+0x02` `uint16_t` LE: live electronic lens focal length in **`0.1 mm`** (`180` = `18.0 mm`, `1050` = `105.0 mm`) | Probe 1 (`18..105 mm`), v3 (`18..34 mm`) |
 | `LENS_SHIFT_PA` | `0x044541B6` | `0x644541B6` | `+0x00/+0x02` LE16 lens shift (read `0` on 18–105mm G OSS in Probe 1) | Probe 1 |
@@ -53,6 +53,11 @@ Single source of truth for all **live-verified** physical RAM addresses, sensor 
   - `ax_out = +ay_raw` (`pkt1 +0x5C`), `ay_out = +ax_raw` (`pkt1 +0x5A`, reads `-16,167 LSB = -1g` upright), `az_out = +az_raw` (`pkt1 +0x5E`), `ascale = 1 / |a_quiet| ≈ 0.00006198 g/LSB`.
 - **Gyroflow v1.7.1 orientation tag:** **`orientation,yxz`** (verified by Gyroflow Auto Sync ±1 ms AND visually verified Horizon Lock straightening a 32° sideways tilt to `0.0°`!).
 - **Rolling shutter (4K 25p full-width 6K-oversampled):** **`frame_readout_time = 33.3 ms`**, `frame_readout_direction = "TopToBottom"`.
+- **Verified Body-IBIS Calibration (`C0014`/`C0015`, Sniper 23mm f/1.2 electronic, `docs/a6600_ibis_cal_sniper23.json`):**
+  - `pkt3 +0x30` (`ibis_x`) = **Pitch** sensor shift (`0 ms` lag vs gyro, `k_p_ix = -1.509` relative to `0.1830 µm/LSB` → **`0.276 µm/LSB`**); restores SteadyShot-ON pitch `R²` from `0.9697 → 0.9804` (matching SteadyShot-OFF `0.9803`).
+  - `pkt3 +0x32` (`ibis_y`) = **Yaw** sensor shift (`0 ms` lag vs gyro, `k_y_iy = -1.253` relative to `0.1830 µm/LSB` → **`0.229 µm/LSB`**); lifts SteadyShot-ON yaw `R²` from `0.9889 → 0.9897`.
+  - `pkt3 +0x56/+0x58` (`hall_l`/`hall_r`): symmetric left/right pitch voice-coil Hall sensors (`hall_l + hall_r` tracks pitch, `hall_l - hall_r` tracks roll).
+  - **Gyroflow AutoSync proof on `C0014.MP4`:** Raw gyro-only **FAILED** (`Not enough of the image could be tracked`); calibrated IBIS-subtracted `.gcsv` **LOCKED** (`-631.7 ms`).
 - **Dynamic Zoom `.gyroflow` injection (`make_gyroflow_v3.py`):**
   - Export project with `--export-project 3` (embeds `file_metadata` as `base91(zlib(CBOR))`).
   - Decode CBOR map, populate `lens_positions` (`{vid_us: fl_mm}`) and `lens_params` (`{vid_us: {"focal_length": fl_mm, ...}}`) shifted by exact autosync offset (`-566 ms`), add `calibration_data.interpolations` (`18, 24, 35, 50, 70, 105 mm`), re-encode CBOR → zlib → base91, and clear `gyro_source.filepath = ""`.

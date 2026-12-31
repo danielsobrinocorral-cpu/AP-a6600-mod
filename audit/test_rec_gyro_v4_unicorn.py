@@ -414,7 +414,8 @@ def main() -> int:
     a1 = analyze_ibis(TEMP_OUT / "c01.bin", manual_focal_mm=23.0)
     assert a1["flags"]["ibis_en"] == 1 and a1["flags"]["lens_manual"] == 1
     assert a1["ibis_shift_um"]["x_ptp_um"] > 100.0
-    assert a1["ibis_equiv_angle_deg"]["yaw_ptp_deg"] > 0.25
+    assert a1["ibis_equiv_angle_deg"]["pitch_ptp_deg"] > 0.25
+    assert a1["ibis_equiv_angle_deg"]["yaw_ptp_deg"] > 0.15
     exp1 = export_ibis_gcsv(TEMP_OUT / "c01.bin", TEMP_OUT / "ibis_out", manual_focal_mm=23.0)
     assert exp1["ibis_subtraction_applied"] is True
     assert Path(exp1["output_gcsv"]).exists()

@@ -1,0 +1,30 @@
+{
+  "schema": "a6600_ibis_cal_v1",
+  "calibrated": true,
+  "camera": "ILCE-6600 (38114_05.2021081001)",
+  "calibration_lens": "Sniper 23mm f/1.2 (non-OSS, electronic 23.0 mm)",
+  "calibration_date": "2026-12-31",
+  "ibis_mm_per_lsb": 0.000183013916015625,
+  "effective_pitch_um_per_lsb": 0.2762,
+  "effective_yaw_um_per_lsb": 0.2293,
+  "smooth_sigma_samples": 0.8,
+  "lag_ms": 0.0,
+  "r2_verification_c0014": {
+    "pitch_gyro_only": 0.9697,
+    "pitch_gyro_plus_ibis": 0.9804,
+    "yaw_gyro_only": 0.9889,
+    "yaw_gyro_plus_ibis": 0.9897,
+    "c0015_ibis_off_pitch_baseline": 0.9803,
+    "gyroflow_autosync_raw_ibis_on": "FAILED (not enough tracks)",
+    "gyroflow_autosync_ibis_subtracted": "LOCKED (-631.7 ms)"
+  },
+  "yaw_ibis_coupling": {
+    "k_from_ix": 0.0,
+    "k_from_iy": -1.253
+  },
+  "pitch_ibis_coupling": {
+    "k_from_ix": -1.509,
+    "k_from_iy": 0.0
+  },
+  "hall_roll_gain_rad_per_lsb": 0.0
+}

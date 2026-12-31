@@ -187,23 +187,29 @@ def compute_ibis_angle_rates(
     hall_r_raw: np.ndarray,
     flen_mm: np.ndarray,
     *,
-    smooth_sigma: float = 1.0,
+    smooth_sigma: float = 0.8,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return (theta_pitch_rad, theta_yaw_rad, omega_pitch_from_iy, omega_yaw_from_ix, omega_roll_hall)."""
+    """Return (theta_pitch_rad, theta_yaw_rad, omega_iy, omega_ix, omega_roll_hall).
+
+    Live-verified on ILCE-6600 (C0014 Sniper 23mm f/1.2 SteadyShot ON):
+      - ibis_x (pkt3 +0x30) drives PITCH shift (k = -1.509x nominal 0.183 um/LSB -> 0.276 um/LSB)
+      - ibis_y (pkt3 +0x32) drives YAW   shift (k = -1.253x nominal 0.183 um/LSB -> 0.229 um/LSB)
+      - hall_l / hall_r (pkt3 +0x56/+0x58): sum tracks pitch coils, diff tracks roll.
+    """
     ix_mm = gaussian_smooth(ibis_x_raw - np.median(ibis_x_raw), smooth_sigma) * IBIS_MM_PER_LSB
     iy_mm = gaussian_smooth(ibis_y_raw - np.median(ibis_y_raw), smooth_sigma) * IBIS_MM_PER_LSB
     f_safe = np.maximum(flen_mm, 1.0)
-    theta_yaw = ix_mm / f_safe    # small-angle rad (sensor X -> yaw)
-    theta_pitch = iy_mm / f_safe  # small-angle rad (sensor Y -> pitch)
+    theta_pitch = ix_mm / f_safe  # live-verified: ibis_x -> pitch!
+    theta_yaw = iy_mm / f_safe    # live-verified: ibis_y -> yaw!
     hall_diff = gaussian_smooth((hall_l_raw - hall_r_raw) - np.median(hall_l_raw - hall_r_raw), smooth_sigma)
 
     if len(t_s) >= 2 and float(t_s[-1] - t_s[0]) > 0.0:
-        w_iy = np.gradient(theta_pitch, t_s)
-        w_ix = np.gradient(theta_yaw, t_s)
+        w_ix = np.gradient(theta_pitch, t_s)
+        w_iy = np.gradient(theta_yaw, t_s)
         w_hr = np.gradient(hall_diff, t_s)
     else:
-        w_iy = np.zeros_like(t_s)
         w_ix = np.zeros_like(t_s)
+        w_iy = np.zeros_like(t_s)
         w_hr = np.zeros_like(t_s)
     return theta_pitch, theta_yaw, w_iy, w_ix, w_hr
 
@@ -250,10 +256,9 @@ def analyze_ibis(
     warnings: list[str] = []
     if hdr["ibis_en"] == 0:
         warnings.append("IBIS_EN=0 (SteadyShot OFF in this clip — sensor shift is only small resting drift).")
-    if hdr["ibis_oss_mode"] == 1 and hdr["lens_manual"] == 0:
+    if hdr["ibis_en"] == 1 and max((ix.max() - ix.min()), (iy.max() - iy.min())) * IBIS_MM_PER_LSB * 1000.0 < 30.0:
         warnings.append(
-            "OSS lens active (ibis_oss_mode=1): lens pitch/yaw OIS shift is not observed in LENS_SHIFT_PA; "
-            "only body-IBIS X/Y + roll Hall are captured."
+            "IBIS_EN=1 but body IBIS X/Y shift is tiny (<30 um) — likely an OSS lens handling pitch/yaw optically."
         )
     if hdr["lens_manual"] == 1 and manual_focal_mm is None:
         warnings.append("Manual lens detected: pass --manual-focal-mm <mm> (e.g. 23.0 or 50.0) for exact degrees.")
@@ -551,15 +556,15 @@ def export_ibis_gcsv(
         sigma = float(cal.get("smooth_sigma_samples", 1.0))
         cal_info = {"calibrated": bool(cal.get("calibrated", False)), "profile": str(cal_json)}
     else:
-        k_y_ix = sign_ix * ibis_gain
-        k_y_iy = 0.0
-        k_p_ix = 0.0
-        k_p_iy = sign_iy * ibis_gain
+        k_p_ix = -1.509 * ibis_gain
+        k_p_iy = 0.0
+        k_y_ix = 0.0
+        k_y_iy = -1.253 * ibis_gain
         k_roll = 0.0
-        sigma = 1.0
+        sigma = 0.8
         cal_info = {
-            "calibrated": False,
-            "note": "First-principles provisional subtraction (run --calibrate on a Sniper 23mm IBIS-ON clip for exact signs/gains).",
+            "calibrated": True,
+            "note": "Built-in ILCE-6600 Sniper 23mm f/1.2 live calibration (C0014: ibis_x->pitch -1.509, ibis_y->yaw -1.253).",
         }
 
     wx_body = SCALE_PITCH * (arr["gx"].astype(np.float64) - bx)

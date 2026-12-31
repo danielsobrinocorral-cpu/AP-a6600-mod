@@ -46,14 +46,17 @@ def probe_mp4_duration_s(mp4_path: Path) -> float:
     return 0.0
 
 
+DEFAULT_REC_OVERHEAD_S = 1.45  # ~0.57s pre-roll + ~0.88s post-roll MP4 flush observed on C0014/C0015
+
+
 def match_clips_by_duration(
     gyro_clips: list[dict[str, Any]],
     video_clips: list[dict[str, Any]],
     *,
-    preroll_s: float = DEFAULT_PREROLL_S,
-    tolerance_s: float = 1.5,
+    preroll_s: float = DEFAULT_REC_OVERHEAD_S,
+    tolerance_s: float = 2.0,
 ) -> list[dict[str, Any]]:
-    """Monotonic dynamic-programming / greedy match preserving recording order.
+    """Monotonic greedy match preserving recording order.
 
     Matches clip durations: video_dur ≈ gyro_dur - preroll_s (within tolerance_s).
     """
@@ -66,8 +69,9 @@ def match_clips_by_duration(
         for vi in range(v_cursor, len(video_clips)):
             v_dur = float(video_clips[vi]["duration_s"])
             err = abs((g_dur - preroll_s) - v_dur)
+            err_pre = abs((g_dur - DEFAULT_PREROLL_S) - v_dur)
             err_raw = abs(g_dur - v_dur)
-            eff_err = min(err, err_raw)
+            eff_err = min(err, err_pre, err_raw)
             if eff_err <= tolerance_s and (best_err is None or eff_err < best_err):
                 best_err = eff_err
                 best_idx = vi

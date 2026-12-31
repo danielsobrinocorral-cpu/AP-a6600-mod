@@ -46,6 +46,7 @@ phase_a_run*/
 rec_ibis_probe_run*/
 rec_gyro_v3_run*/
 rec_gyro_v4_run*/
+fsys_probe_run*/
 test_clips_*/
 
 # Local run logs, receipts & transient probe outputs
