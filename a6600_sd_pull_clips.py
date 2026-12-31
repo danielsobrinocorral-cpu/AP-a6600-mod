@@ -723,8 +723,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="Offline exFAT/FAT32 parser test (zero USB contact)")
     ap.add_argument("--list", action="store_true", help="List clips in /PRIVATE/M4ROOT/CLIP (read-only)")
     ap.add_argument("--pull-latest", type=int, default=0, metavar="N", help="Download N newest .MP4 clips + XML sidecars")
+    ap.add_argument("--pull-gyrolog", action="store_true", help="Also list/download all files in /GYROLOG (read-only)")
     ap.add_argument("--out-dir", type=Path, default=None)
-    ap.add_argument("--max-total-mb", type=float, default=600.0)
+    ap.add_argument("--max-total-mb", type=float, default=1200.0)
     args = ap.parse_args()
 
     if args.self_test:
@@ -733,6 +734,25 @@ def main() -> int:
 
     msc, _lun, fs = open_sd_fs()
     try:
+        if args.pull_gyrolog:
+            gdir = fs.find_dir(["GYROLOG"])
+            if gdir is None:
+                print("GYROLOG_DIR_NOT_FOUND")
+            else:
+                gentries = sorted(
+                    [e for e in fs.list_dir(gdir.first_cluster, gdir.no_fat_chain) if not e.is_dir],
+                    key=lambda e: e.name.upper(),
+                )
+                print(f"GYROLOG count: {len(gentries)}")
+                if args.out_dir is not None:
+                    args.out_dir.mkdir(parents=True, exist_ok=True)
+                for ge in gentries:
+                    if args.out_dir is not None:
+                        gsha = fs.download_entry(ge, args.out_dir / ge.name)
+                        print(f"PULL_GYROLOG_OK {ge.name} {ge.size} B sha256={gsha}")
+                    else:
+                        print(f"  /GYROLOG/{ge.name:16s}  {ge.size:8d} B  ts={ge.timestamp:#010x}")
+
         clip_dir = fs.find_dir(["PRIVATE", "M4ROOT", "CLIP"])
         if clip_dir is None:
             raise RuntimeError("/PRIVATE/M4ROOT/CLIP not found on SD card")

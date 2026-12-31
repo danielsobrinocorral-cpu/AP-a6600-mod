@@ -147,6 +147,27 @@ GYRO5_C = r'''/* GyroLog v5 (SMOD v2) — Unlimited Streaming On-Card /GYROLOG/ 
 #ifndef CFG_WARN_FREE_MB
 #define CFG_WARN_FREE_MB          512u   /* Set low_space_warn flag if SD < 512 MiB free */
 #endif
+#ifndef CFG_TOAST_OK_US
+#define CFG_TOAST_OK_US           2500000u /* 2.5 s floating toast for READY / SAVED */
+#endif
+#ifndef CFG_TOAST_WARN_US
+#define CFG_TOAST_WARN_US         3500000u /* 3.5 s floating toast for warnings / errors */
+#endif
+
+/* Known Sony CXD90045 /dev/stream & /dev/mem RGBA4444 OSD surface sizes */
+#define OSD_96K_BYTES             0x00096000u /* 640x480 stride 640 u16 */
+#define OSD_78K_BYTES             0x00078000u /* 640x384 stride 640 u16 */
+#define OSD_6A4_BYTES             0x0006A400u /* 532x400 stride 544 u16 */
+#define OSD_6B0_BYTES             0x0006B000u /* 532x400 page-rounded */
+#define OSD_81K_BYTES             0x00081000u /* Live View pair (safe 640x384) */
+
+/* RGBA4444 colors: (R<<12)|(G<<8)|(B<<4)|A */
+#define OSD_COL_TRANSP            0x0000u
+#define OSD_COL_BG                0x112Du
+#define OSD_COL_WHITE             0xFFFFu
+#define OSD_COL_GREEN             0x1B8Fu
+#define OSD_COL_ORANGE            0xF60Fu
+#define OSD_COL_RED               0xE44Fu
 
 #define SAMPLE_BYTES              28u
 #define HDR_BYTES                 64u
@@ -243,7 +264,13 @@ typedef struct {
     uint32_t chunk_buf_va;       /* +84 */
     uint32_t chunk_buf_len;      /* +88 */
     uint32_t devmem_fd;          /* +92 */
-    uint32_t pad[8];             /* +96..127 */
+    uint32_t osd_a;              /* +96  : discovered OSD surface A VA */
+    uint32_t osd_b;              /* +100 : discovered OSD surface B VA */
+    uint16_t osd_w;              /* +104 : active OSD width px */
+    uint16_t osd_h;              /* +106 : active OSD height px */
+    uint16_t osd_stride_px;      /* +108 : row stride in u16 pixels */
+    uint16_t toast_active;       /* +110 : 1 while pill is drawn on OSD */
+    uint32_t pad[4];             /* +112..127 */
 } gyro5_state_t;
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
@@ -374,6 +401,172 @@ static void f_hex8(fmt_t *f, uint32_t v) {
     for (int s = 28; s >= 0; s -= 4) f_ch(f, H[(v >> (uint32_t)s) & 0xFu]);
 }
 
+/* ---- Compact 5x7 font & fail-safe floating OSD toast renderer ---- */
+typedef struct {
+    uint64_t until_us;
+    uint64_t last_draw_us;
+    uint16_t accent;
+    char     text[32];
+} osd_toast_t;
+
+static const uint8_t *osd_glyph5x7(char c) {
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    static const uint8_t g_sp[5]  = {0x00,0x00,0x00,0x00,0x00};
+    static const uint8_t g_dot[5] = {0x00,0x60,0x60,0x00,0x00};
+    static const uint8_t g_col[5] = {0x00,0x36,0x36,0x00,0x00};
+    static const uint8_t g_dsh[5] = {0x08,0x08,0x08,0x08,0x08};
+    static const uint8_t g_sl[5]  = {0x20,0x10,0x08,0x04,0x02};
+    static const uint8_t g_exc[5] = {0x00,0x00,0x5f,0x00,0x00};
+    static const uint8_t g_dig[10][5] = {
+        {0x3e,0x51,0x49,0x45,0x3e}, {0x00,0x42,0x7f,0x40,0x00},
+        {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4b,0x31},
+        {0x18,0x14,0x12,0x7f,0x10}, {0x27,0x45,0x45,0x45,0x39},
+        {0x3c,0x4a,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+        {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1e},
+    };
+    static const uint8_t g_alp[26][5] = {
+        {0x7e,0x11,0x11,0x11,0x7e}, {0x7f,0x49,0x49,0x49,0x36},
+        {0x3e,0x41,0x41,0x41,0x22}, {0x7f,0x41,0x41,0x22,0x1c},
+        {0x7f,0x49,0x49,0x49,0x41}, {0x7f,0x09,0x09,0x09,0x01},
+        {0x3e,0x41,0x49,0x49,0x7a}, {0x7f,0x08,0x08,0x08,0x7f},
+        {0x00,0x41,0x7f,0x41,0x00}, {0x20,0x40,0x41,0x3f,0x01},
+        {0x7f,0x08,0x14,0x22,0x41}, {0x7f,0x40,0x40,0x40,0x40},
+        {0x7f,0x02,0x0c,0x02,0x7f}, {0x7f,0x04,0x08,0x10,0x7f},
+        {0x3e,0x41,0x41,0x41,0x3e}, {0x7f,0x09,0x09,0x09,0x06},
+        {0x3e,0x41,0x51,0x21,0x5e}, {0x7f,0x09,0x19,0x29,0x46},
+        {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7f,0x01,0x01},
+        {0x3f,0x40,0x40,0x40,0x3f}, {0x1f,0x20,0x40,0x20,0x1f},
+        {0x3f,0x40,0x38,0x40,0x3f}, {0x63,0x14,0x08,0x14,0x63},
+        {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43},
+    };
+    if (c >= 'A' && c <= 'Z') return g_alp[c - 'A'];
+    if (c >= '0' && c <= '9') return g_dig[c - '0'];
+    if (c == '.') return g_dot;
+    if (c == ':') return g_col;
+    if (c == '-') return g_dsh;
+    if (c == '/') return g_sl;
+    if (c == '!') return g_exc;
+    return g_sp;
+}
+
+static void osd_draw_pill_to(uint32_t fb_va, const char *text, uint16_t accent, int clear) {
+    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
+    if (!fb_va || w < 320u || h < 240u || stride < w) return;
+    uint32_t bw = (w >= 420u) ? 380u : (w - 32u);
+    uint32_t bh = 30u;
+    uint32_t bx = (w - bw) >> 1;
+    uint32_t by = 32u;
+    if (by + bh >= h) return;
+
+    volatile uint16_t *fb = (volatile uint16_t *)(uintptr_t)fb_va;
+    for (uint32_t y = by; y < by + bh; y++) {
+        volatile uint16_t *row = fb + (y * stride);
+        for (uint32_t x = bx; x < bx + bw; x++) {
+            if (clear) {
+                row[x] = OSD_COL_TRANSP;
+            } else {
+                int bdr = (y == by || y == by + bh - 1u || x == bx || x == bx + bw - 1u ||
+                           y == by + 1u || y == by + bh - 2u);
+                int bar = (x >= bx + 2u && x < bx + 8u && y >= by + 2u && y < by + bh - 2u);
+                row[x] = (bdr || bar) ? accent : OSD_COL_BG;
+            }
+        }
+    }
+    if (clear || !text) return;
+
+    uint32_t len = 0;
+    while (text[len] && len < 28u) len++;
+    uint32_t tw = len * 12u;
+    uint32_t sx = bx + 12u + ((bw > tw + 16u) ? ((bw - 16u - tw) >> 1) : 0u);
+    uint32_t sy = by + 8u;
+    for (uint32_t i = 0; i < len && sx + 10u < bx + bw - 4u; i++, sx += 12u) {
+        const uint8_t *g = osd_glyph5x7(text[i]);
+        for (uint32_t cx = 0; cx < 5u; cx++) {
+            uint8_t bits = g[cx];
+            for (uint32_t ry = 0; ry < 7u; ry++) {
+                if (!((bits >> ry) & 1u)) continue;
+                uint32_t px = sx + (cx << 1);
+                uint32_t py = sy + (ry << 1);
+                fb[py * stride + px] = OSD_COL_WHITE;
+                fb[py * stride + px + 1u] = OSD_COL_WHITE;
+                fb[(py + 1u) * stride + px] = OSD_COL_WHITE;
+                fb[(py + 1u) * stride + px + 1u] = OSD_COL_WHITE;
+            }
+        }
+    }
+}
+
+static void osd_render_toast(const osd_toast_t *t, int clear) {
+    if (!ST->osd_a) return;
+    osd_draw_pill_to(ST->osd_a, t ? t->text : 0, t ? t->accent : 0u, clear);
+    if (ST->osd_b && ST->osd_b != ST->osd_a) {
+        osd_draw_pill_to(ST->osd_b, t ? t->text : 0, t ? t->accent : 0u, clear);
+    }
+    __asm__ volatile("dsb" ::: "memory");
+    ST->toast_active = clear ? 0u : 1u;
+}
+
+static void osd_show_toast(osd_toast_t *t, uint32_t code, uint32_t arg, const char *msg, uint16_t accent, uint32_t dur_us) {
+    ST->toast_code = code;
+    ST->toast_arg = arg;
+    ST->toast_seq++;
+    uint32_t i = 0;
+    for (; i < 31u && msg[i]; i++) t->text[i] = msg[i];
+    t->text[i] = 0;
+    t->accent = accent;
+    uint64_t now = mono_us();
+    t->last_draw_us = now;
+    t->until_us = dur_us ? (now + (uint64_t)dur_us) : 0ULL;
+    osd_render_toast(t, 0);
+}
+
+static void osd_tick_toast(osd_toast_t *t) {
+    if (!ST->toast_active || t->until_us == 0ULL) return;
+    uint64_t now = mono_us();
+    if (now >= t->until_us) {
+        t->until_us = 0ULL;
+        osd_render_toast(t, 1);
+    } else if (now - t->last_draw_us >= 250000ULL) {
+        t->last_draw_us = now;
+        osd_render_toast(t, 0);
+    }
+}
+
+static void fmt_toast_num(char out[32], const char *prefix, uint32_t val, const char *suffix) {
+    uint32_t o = 0;
+    while (*prefix && o < 24u) out[o++] = *prefix++;
+    char tmp[12]; uint32_t k = 0;
+    if (val == 0u) {
+        tmp[k++] = '0';
+    } else {
+        uint32_t v = val;
+        while (v > 0u && k < sizeof(tmp)) {
+            uint32_t q = u32_div10(v);
+            tmp[k++] = (char)('0' + (v - q * 10u));
+            v = q;
+        }
+    }
+    while (k > 0u && o < 30u) out[o++] = tmp[--k];
+    while (*suffix && o < 31u) out[o++] = *suffix++;
+    out[o] = 0;
+}
+
+static void fmt_toast_clip(char out[32], const char *prefix, uint32_t idx) {
+    uint32_t o = 0;
+    while (*prefix && o < 20u) out[o++] = *prefix++;
+    uint32_t q1 = u32_div10(idx), d0 = idx - q1 * 10u;
+    uint32_t q2 = u32_div10(q1),  d1 = q1 - q2 * 10u;
+    uint32_t q3 = u32_div10(q2),  d2 = q2 - q3 * 10u;
+    uint32_t q4 = u32_div10(q3),  d3 = q3 - q4 * 10u;
+    out[o++] = 'G';
+    out[o++] = (char)('0' + d3);
+    out[o++] = (char)('0' + d2);
+    out[o++] = (char)('0' + d1);
+    out[o++] = (char)('0' + d0);
+    out[o++] = '.'; out[o++] = 'R'; out[o++] = '5';
+    out[o] = 0;
+}
+
 static void set_badge(const char *s) {
     uint32_t i = 0;
     for (; i < 15u && s[i]; i++) ST->status_badge[i] = s[i];
@@ -401,6 +594,8 @@ static void write_status(const char *state, const char *last_file, uint32_t driv
     f_str(&f, "OVERFLOWS="); f_u32(&f, ST->last_overflows); f_ch(&f, '\n');
     f_str(&f, "LAST_ERR=0x"); f_hex8(&f, (uint32_t)ST->last_err); f_ch(&f, '\n');
     f_str(&f, "TOAST="); f_u32(&f, ST->toast_code); f_ch(&f, '\n');
+    f_str(&f, "OSD_A=0x"); f_hex8(&f, ST->osd_a); f_str(&f, " OSD_B=0x"); f_hex8(&f, ST->osd_b);
+    f_str(&f, " OSD_WH="); f_u32(&f, ST->osd_w); f_ch(&f, 'x'); f_u32(&f, ST->osd_h); f_ch(&f, '\n');
     int fd = sc3(SYS_open, (int)STATUS_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         sc3(SYS_write, fd, (int)f.b, (int)f.n);
@@ -449,6 +644,7 @@ static int locate_fsys_bases(uint8_t *scratch, uint32_t *out_rx, uint32_t *out_r
     scratch[total] = 0;
 
     uint32_t rx_bias = 0, rw_bias = 0;
+    uint32_t a96 = 0, b96 = 0, a78 = 0, b78 = 0, a6a = 0, b6a = 0, a81 = 0, b81 = 0;
     uint32_t p = 0;
     while (p < total) {
         uint32_t ls = p;
@@ -456,24 +652,42 @@ static int locate_fsys_bases(uint8_t *scratch, uint32_t *out_rx, uint32_t *out_r
         uint32_t ll = p - ls;
         if (p < total) p++;
         const char *ln = (const char *)(scratch + ls);
-        if (!line_contains(ln, ll, "libInfraFsys.so")) continue;
         uint32_t q = 0;
         uint32_t start = parse_hex(ln, &q, ll);
         if (q < ll && ln[q] == '-') q++;
-        (void)parse_hex(ln, &q, ll);
+        uint32_t end = parse_hex(ln, &q, ll);
         while (q < ll && ln[q] == ' ') q++;
         if (q + 4u > ll) continue;
-        char perm_r = ln[q], perm_w = ln[q + 1u], perm_x = ln[q + 2u];
+        char perm_r = ln[q], perm_w = ln[q + 1u], perm_x = ln[q + 2u], perm_s = ln[q + 3u];
         q += 4u;
         while (q < ll && ln[q] == ' ') q++;
         uint32_t off = parse_hex(ln, &q, ll);
-        if (perm_r == 'r' && perm_x == 'x' && off == 0u && rx_bias == 0u) {
-            rx_bias = start;
-        } else if (perm_r == 'r' && perm_w == 'w' && rw_bias == 0u) {
-            /* PT_LOAD RW has p_offset=0x62000, p_vaddr=0x6A000 -> bias = start - (off + 0x8000) */
-            rw_bias = start - (off + 0x8000u);
+        uint32_t sz = (end > start) ? (end - start) : 0u;
+
+        if (line_contains(ln, ll, "libInfraFsys.so")) {
+            if (perm_r == 'r' && perm_x == 'x' && off == 0u && rx_bias == 0u) {
+                rx_bias = start;
+            } else if (perm_r == 'r' && perm_w == 'w' && rw_bias == 0u) {
+                /* PT_LOAD RW has p_offset=0x62000, p_vaddr=0x6A000 -> bias = start - (off + 0x8000) */
+                rw_bias = start - (off + 0x8000u);
+            }
+        } else if (perm_r == 'r' && perm_w == 'w' && perm_s == 's' &&
+                   (line_contains(ln, ll, "/dev/stream") || line_contains(ln, ll, "/dev/mem"))) {
+            if (sz == OSD_96K_BYTES) {
+                if (!a96) a96 = start; else if (!b96 && start != a96) b96 = start;
+            } else if (sz == OSD_78K_BYTES) {
+                if (!a78) a78 = start; else if (!b78 && start != a78) b78 = start;
+            } else if (sz == OSD_6A4_BYTES || sz == OSD_6B0_BYTES) {
+                if (!a6a) a6a = start; else if (!b6a && start != a6a) b6a = start;
+            } else if (sz == OSD_81K_BYTES) {
+                if (!a81) a81 = start; else if (!b81 && start != a81) b81 = start;
+            }
         }
     }
+    if (a96) { ST->osd_a = a96; ST->osd_b = b96; ST->osd_w = 640u; ST->osd_h = 480u; ST->osd_stride_px = 640u; }
+    else if (a78) { ST->osd_a = a78; ST->osd_b = b78; ST->osd_w = 640u; ST->osd_h = 384u; ST->osd_stride_px = 640u; }
+    else if (a6a) { ST->osd_a = a6a; ST->osd_b = b6a; ST->osd_w = 532u; ST->osd_h = 400u; ST->osd_stride_px = 544u; }
+    else if (a81) { ST->osd_a = a81; ST->osd_b = b81; ST->osd_w = 640u; ST->osd_h = 384u; ST->osd_stride_px = 640u; }
     if (!rx_bias || !rw_bias) return -2;
     *out_rx = rx_bias;
     *out_rw = rw_bias;
@@ -689,7 +903,7 @@ static int stream_flush_buf(const fsys_api_t *api, stream_clip_t *sc, int do_flu
     return 0;
 }
 
-static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, uint8_t *buf,
+static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast_t *toast, uint8_t *buf,
                              uint32_t session_t0_ms, uint16_t flags,
                              int16_t pre_gx, int16_t pre_gy, int16_t pre_gz, uint16_t pre_cnt,
                              uint16_t init_flen) {
@@ -703,7 +917,7 @@ static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, uint8_t *
     uint32_t drv = sd_drive_letter(api);
     if (!drv) {
         ST->last_err = -40;
-        post_toast(TOAST_NO_CARD, 0);
+        osd_show_toast(toast, TOAST_NO_CARD, 0, "GYROLOG: NO SD CARD!", OSD_COL_RED, CFG_TOAST_WARN_US);
         set_badge("NO SD");
         write_status("NO_CARD", "none", 0);
         return -40;
@@ -712,14 +926,21 @@ static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, uint8_t *
     ST->last_free_mb = free_mb;
     if (free_mb < CFG_MIN_FREE_MB) {
         ST->last_err = -41;
-        post_toast(TOAST_LOW_SPACE, free_mb);
+        char tmsg[32];
+        fmt_toast_num(tmsg, "GYROLOG SD FULL ", free_mb, "MB!");
+        osd_show_toast(toast, TOAST_LOW_SPACE, free_mb, tmsg, OSD_COL_RED, CFG_TOAST_WARN_US);
         set_badge("SD FULL");
         write_status("LOW_SPACE", "none", drv);
         return -41;
     }
     if (free_mb < CFG_WARN_FREE_MB) {
         sc->flags |= (1u << 5);
-        post_toast(TOAST_LOW_SPACE, free_mb);
+        char tmsg[32];
+        fmt_toast_num(tmsg, "GYROLOG LOW SD ", free_mb, "MB");
+        osd_show_toast(toast, TOAST_LOW_SPACE, free_mb, tmsg, OSD_COL_RED, CFG_TOAST_WARN_US);
+    } else if (ST->toast_active) {
+        /* Clear any lingering READY pill cleanly when REC starts */
+        osd_render_toast(toast, 1);
     }
 
     char dir_path[16];
@@ -799,9 +1020,13 @@ static int stream_begin_clip(const fsys_api_t *api, stream_clip_t *sc, uint8_t *
     return 0;
 }
 
-static int stream_end_clip(const fsys_api_t *api, stream_clip_t *sc, uint16_t stop_reason) {
+static int stream_end_clip(const fsys_api_t *api, stream_clip_t *sc, osd_toast_t *toast, uint16_t stop_reason) {
     if (!sc->open) return 0;
-    post_toast(TOAST_SAVING, sc->clip_idx);
+    {
+        char smsg[32];
+        fmt_toast_clip(smsg, "SAVING ", sc->clip_idx);
+        osd_show_toast(toast, TOAST_SAVING, sc->clip_idx, smsg, OSD_COL_ORANGE, CFG_TOAST_OK_US);
+    }
     set_badge("SAVING");
 
     int rc = stream_flush_buf(api, sc, 1);
@@ -859,11 +1084,13 @@ static int stream_end_clip(const fsys_api_t *api, stream_clip_t *sc, uint16_t st
 
     if (rc == 0) {
         ST->clips_saved++;
-        post_toast(TOAST_SAVED, sc->clip_idx);
+        char smsg[32];
+        fmt_toast_clip(smsg, "GYRO SAVED ", sc->clip_idx);
+        osd_show_toast(toast, TOAST_SAVED, sc->clip_idx, smsg, OSD_COL_GREEN, CFG_TOAST_OK_US);
         set_badge("SAVED");
         write_status("ARMED", sc->path, sc->drive);
     } else {
-        post_toast(TOAST_ERR, (uint32_t)rc);
+        osd_show_toast(toast, TOAST_ERR, (uint32_t)rc, "GYROLOG SAVE ERROR!", OSD_COL_RED, CFG_TOAST_WARN_US);
         set_badge("SAVE ERR");
         write_status("SAVE_ERR", sc->path, sc->drive);
     }
@@ -947,9 +1174,22 @@ static void gyro5_worker_body(void) {
         return;
     }
 
+    osd_toast_t toast;
+    zero_mem(&toast, sizeof(toast));
+
     uint32_t init_drv = sd_drive_letter(&fsys);
     ST->last_free_mb = init_drv ? query_free_mb(&fsys, init_drv) : 0u;
-    post_toast(init_drv ? TOAST_ARMED : TOAST_NO_CARD, ST->last_free_mb);
+    if (init_drv) {
+        char rmsg[32];
+        uint32_t gb = ST->last_free_mb >> 10;
+        if (gb > 0u) fmt_toast_num(rmsg, "GYROLOG READY ", gb, "GB");
+        else fmt_toast_num(rmsg, "GYROLOG READY ", ST->last_free_mb, "MB");
+        osd_show_toast(&toast, TOAST_ARMED, ST->last_free_mb, rmsg,
+                       (ST->last_free_mb < CFG_WARN_FREE_MB) ? OSD_COL_RED : OSD_COL_GREEN,
+                       CFG_TOAST_OK_US);
+    } else {
+        osd_show_toast(&toast, TOAST_NO_CARD, 0, "GYROLOG: NO SD CARD!", OSD_COL_RED, CFG_TOAST_WARN_US);
+    }
     set_badge(init_drv ? "ARMED" : "NO SD");
     write_status(init_drv ? "ARMED" : "NO_CARD", "none", init_drv);
 
@@ -983,6 +1223,7 @@ static void gyro5_worker_body(void) {
                     pre_cnt++;
                     last_ring_idx = ridx;
                 }
+                osd_tick_toast(&toast);
                 sleep_ns(CFG_IDLE_POLL_NS);
                 continue;
             }
@@ -1000,9 +1241,12 @@ static void gyro5_worker_body(void) {
             uint64_t elapsed_us = mono_us() - t_session0_us;
             uint32_t t0_ms = (uint32_t)((elapsed_us * 0x10624DD3ULL) >> 38);
 
-            if (stream_begin_clip(&fsys, &clip, scratch, t0_ms, flags, pgx, pgy, pgz, pre_cnt, fl01) != 0) {
+            if (stream_begin_clip(&fsys, &clip, &toast, scratch, t0_ms, flags, pgx, pgy, pgz, pre_cnt, fl01) != 0) {
                 /* Wait until REC stops before retrying next clip so we don't spam errors */
-                while (!ST->stop_req && (*rec_flag_p != 0u)) sleep_ns(CFG_IDLE_POLL_NS);
+                while (!ST->stop_req && (*rec_flag_p != 0u)) {
+                    osd_tick_toast(&toast);
+                    sleep_ns(CFG_IDLE_POLL_NS);
+                }
                 continue;
             }
             last_ring_idx = rd16_le(ring_idx_p) & 0xFu;
@@ -1047,7 +1291,7 @@ static void gyro5_worker_body(void) {
 
                 if (clip.buf_samples >= CFG_FLUSH_SAMPLES) {
                     if (stream_flush_buf(&fsys, &clip, 0) != 0) {
-                        (void)stream_end_clip(&fsys, &clip, 4u /* WRITE_ERR */);
+                        (void)stream_end_clip(&fsys, &clip, &toast, 4u /* WRITE_ERR */);
                         break;
                     }
                 }
@@ -1056,7 +1300,7 @@ static void gyro5_worker_body(void) {
         }
 
         if (clip.open && (*rec_flag_p == 0u)) {
-            (void)stream_end_clip(&fsys, &clip, 1u /* REC_STOP */);
+            (void)stream_end_clip(&fsys, &clip, &toast, 1u /* REC_STOP */);
             pre_sx = 0; pre_sy = 0; pre_sz = 0; pre_cnt = 0;
             continue;
         }
@@ -1064,8 +1308,9 @@ static void gyro5_worker_body(void) {
     }
 
     if (clip.open) {
-        (void)stream_end_clip(&fsys, &clip, 3u /* MOD_OFF */);
+        (void)stream_end_clip(&fsys, &clip, &toast, 3u /* MOD_OFF */);
     }
+    if (ST->toast_active) osd_render_toast(&toast, 1);
 
     pcache_close(&pc);
     set_badge("OFF");
@@ -1287,6 +1532,8 @@ def main() -> None:
         "-DCFG_FLUSH_SAMPLES=4u",
         "-DCFG_POLL_NS=1000u",
         "-DCFG_IDLE_POLL_NS=1000u",
+        "-DCFG_TOAST_OK_US=50000u",
+        "-DCFG_TOAST_WARN_US=50000u",
     ])
 
     # 3. Bundle TAR with exact pinned live-verified Phase-1 loader binaries + GyroLogV5.mod
@@ -1309,8 +1556,8 @@ def main() -> None:
             ti.mode = mode
             ti.uid = 0
             ti.gid = 0
-            ti.uname = ""
-            ti.gname = ""
+            ti.uname = "root"
+            ti.gname = "root"
             ti.mtime = 0
             tf.addfile(ti, io.BytesIO(data))
 

@@ -200,7 +200,8 @@ def dejitter_timestamps_us(hdr: dict[str, Any], arr: np.ndarray) -> tuple[np.nda
         t_f = t_raw[1:].astype(np.float64)
         slope, intercept = np.polyfit(idx_f, t_f, 1)
         resid_ms = (t_f - (intercept + slope * idx_f)) / 1000.0
-        if slope > 1000.0 and float(np.max(np.abs(resid_ms))) < 35.0:
+        # 16-slot HW ring absorbs pauses up to ~320 ms with zero drops; allow up to 300 ms burst lag!
+        if slope > 1000.0 and float(np.max(np.abs(resid_ms))) < 300.0:
             p5_us = float(np.percentile(t_f - (intercept + slope * idx_f), 5))
             t_clean = np.empty(n, dtype=np.int64)
             t_clean[0] = 0
@@ -208,7 +209,12 @@ def dejitter_timestamps_us(hdr: dict[str, Any], arr: np.ndarray) -> tuple[np.nda
             if t_clean[1] <= 0:
                 t_clean[1:] -= (t_clean[1] - int(round(slope)))
             return t_clean, True, round(float(slope) / 1000.0, 5)
-    return t_raw.copy(), False, None
+    # Fallback: enforce strictly increasing timestamps (>= 1 us step) so np.gradient never divides by zero
+    t_mono = t_raw.copy()
+    for i in range(1, n):
+        if t_mono[i] <= t_mono[i - 1]:
+            t_mono[i] = t_mono[i - 1] + 1
+    return t_mono, False, None
 
 
 def gaussian_smooth(x: np.ndarray, sigma_samples: float) -> np.ndarray:

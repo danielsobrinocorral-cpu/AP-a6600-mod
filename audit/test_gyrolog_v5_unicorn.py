@@ -84,6 +84,7 @@ def run_v5_scenario(
     mount_sd_a: bool = True,
     mount_flash_b: bool = True,
     free_mb: int = 4096,
+    mock_osd: bool = False,
     preexisting_files: dict[str, bytes] | None = None,
     schedule: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -147,11 +148,23 @@ def run_v5_scenario(
     next_sd_h = 100
     fsys_calls: list[tuple[str, str]] = []
 
+    OSD_A_VA = 0x50000000
+    OSD_B_VA = 0x50100000
+    OSD_SZ = 0x00096000
+    osd_max_nonzero = [0]
+    if mock_osd:
+        mu.mem_map(OSD_A_VA, OSD_SZ)
+        mu.mem_map(OSD_B_VA, OSD_SZ)
+
     linux_files: dict[str, bytearray] = {}
-    maps_text = (
-        f"{FSYS_RX_BIAS:08x}-{FSYS_RX_BIAS + 0x62000:08x} r-xp 00000000 b3:01 123 /usr/lib/libInfraFsys.so\n"
-        f"{FSYS_RW_BIAS + 0x6A000:08x}-{FSYS_RW_BIAS + 0xB2000:08x} rw-p 00062000 b3:01 123 /usr/lib/libInfraFsys.so\n"
-    ).encode("ascii")
+    maps_lines = [
+        f"{FSYS_RX_BIAS:08x}-{FSYS_RX_BIAS + 0x62000:08x} r-xp 00000000 b3:01 123 /usr/lib/libInfraFsys.so\n",
+        f"{FSYS_RW_BIAS + 0x6A000:08x}-{FSYS_RW_BIAS + 0xB2000:08x} rw-p 00062000 b3:01 123 /usr/lib/libInfraFsys.so\n",
+    ]
+    if mock_osd:
+        maps_lines.append(f"{OSD_A_VA:08x}-{OSD_A_VA + OSD_SZ:08x} rw-s 23a80000 00:05 456 /dev/stream\n")
+        maps_lines.append(f"{OSD_B_VA:08x}-{OSD_B_VA + OSD_SZ:08x} rw-s 23b16000 00:05 456 /dev/stream\n")
+    maps_text = "".join(maps_lines).encode("ascii")
     open_fds: dict[int, dict[str, Any]] = {}
     next_fd = 10
     heap_ptr = HEAP_BASE
@@ -363,6 +376,12 @@ def run_v5_scenario(
             uc.mem_write(r1, struct.pack("<II", sec, nsec))
             uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 162:  # nanosleep -> advance synthetic camera timeline
+            if mock_osd:
+                # Sample non-zero pixel count in OSD surface A before advancing
+                raw_a = bytes(mu.mem_read(OSD_A_VA, 640 * 70 * 2))
+                nz = sum(1 for i in range(0, len(raw_a), 2) if raw_a[i] or raw_a[i + 1])
+                if nz > osd_max_nonzero[0]:
+                    osd_max_nonzero[0] = nz
             clock_ns[0] += 20_000_000  # +20 ms per step (50 Hz!)
             idx = tick[0]
             tick[0] += 1
@@ -400,13 +419,19 @@ def run_v5_scenario(
     pc = entry_on
     while True:
         pending_resume[0] = None
-        mu.emu_start(pc, RET_SENTINEL, count=2_000_000)
+        mu.emu_start(pc, RET_SENTINEL, count=10_000_000)
         if pending_resume[0] is None:
             break
         pc = pending_resume[0]
 
     status_txt = linux_files.get("/tmp_bt/gyro5/status.txt", b"").decode("ascii", "replace")
-    st_words = struct.unpack("<24I", bytes(mu.mem_read(bss_va, 96)))
+    st_words = struct.unpack("<28I", bytes(mu.mem_read(bss_va, 112)))
+    osd_final_nz = 0
+    if mock_osd:
+        raw_a = bytes(mu.mem_read(OSD_A_VA, OSD_SZ))
+        raw_b = bytes(mu.mem_read(OSD_B_VA, OSD_SZ))
+        osd_final_nz = sum(1 for i in range(0, len(raw_a), 2) if raw_a[i] or raw_a[i + 1]) + \
+                       sum(1 for i in range(0, len(raw_b), 2) if raw_b[i] or raw_b[i + 1])
     return {
         "status_txt": status_txt,
         "sd_files": {k: bytes(v) for k, v in sd_files.items()},
@@ -416,6 +441,10 @@ def run_v5_scenario(
         "last_err": struct.unpack("<i", struct.pack("<I", st_words[14]))[0],
         "toast_code": st_words[15],
         "free_mb": st_words[12],
+        "osd_a": st_words[24],
+        "osd_b": st_words[25],
+        "osd_max_nonzero": osd_max_nonzero[0],
+        "osd_final_nz": osd_final_nz,
     }
 
 
@@ -507,9 +536,24 @@ def main() -> int:
         p_part.write_bytes(r5["sd_files"]["A:/GYROLOG/G0001.R5"][: 64 + 8 * 28 + 7])
         hp, ap = load_rec_bin(p_part)
         assert hp["partial_recovery"] is True and hp["samples"] == 8 and len(ap) == 8
-        print(f"[PASS 6/6] Battery-pull power-loss partial recovery PASS ({hp['samples']} flushed samples rescued)")
+        print(f"[PASS 6/7] Battery-pull power-loss partial recovery PASS ({hp['samples']} flushed samples rescued)")
 
-    print("ALL 6/6 GYROLOG V5 STREAMING ON-CARD UNICORN TESTS PASSED!")
+    # 7. Self-discovering floating OSD toast banner: draws RGBA4444 pill on /dev/stream & cleanly erases to 0x0000!
+    r7 = run_v5_scenario(
+        mock_osd=True,
+        schedule=[
+            {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0},  # 80 ms > 50 ms Unicorn toast timeout -> auto-erase!
+            {"rec": 1}, {"rec": 1, "step_ring": [(10, 20, 2000), (11, 21, 2001)]}, {"rec": 0},
+            {"rec": 0}, {"rec": 0}, {"rec": 0}, {"rec": 0},  # SAVED toast drawn then cleanly auto-erased!
+            {"stop_mod": True},
+        ],
+    )
+    assert r7["osd_a"] == 0x50000000 and r7["osd_b"] == 0x50100000, f"OSD discovery failed: {r7}"
+    assert r7["osd_max_nonzero"] >= 10000, f"Expected full 380x30 OSD toast pill drawn, got {r7['osd_max_nonzero']} px"
+    assert r7["osd_final_nz"] == 0, f"Expected OSD pill cleanly erased to 0x0000, leftover={r7['osd_final_nz']}"
+    print(f"[PASS 7/7] Floating OSD toast PASS (640x480 /dev/stream discovered, {r7['osd_max_nonzero']} px drawn, cleanly erased to 0)")
+
+    print("ALL 7/7 GYROLOG V5 STREAMING ON-CARD + OSD TOAST UNICORN TESTS PASSED!")
     return 0
 
 
