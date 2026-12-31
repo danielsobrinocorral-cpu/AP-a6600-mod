@@ -1,7 +1,6 @@
 # Sony `libInfraFsys.so` Offline Audit — `ILCE-6600` (`38114_05.2021081001`)
 
-> **Status:** 100% OFFLINE AUDIT COMPLETE. **Zero live calls, zero SD writes, zero flash writes.**
-> Before EVER calling any `Fsys_*` write function on the user's private August 2021 build (`38114_05.2021081001`), run the read-only live probe (`build_fsys_audit_probe_kit.py`) to confirm full-file SHA-256, live load bias, all function prologues, `g_fsysStatus`, and mounted drive letters in shooting mode.
+> **Status:** **LIVE-VERIFIED ON `38114_05.2021081001` (2026-12-31)!** Read-only live probe (`a6600_fsys_probe_launch.py --run`, 6.14 s) proved byte-for-byte identical `libInfraFsys.so` (`SHA-256 = 0cc7cd1f...`), **11/11** function prologues exact match in live `im.elf` RAM, `g_fsysStatus = 0x0001` (ready), and `DRIVE_MASK = 0x0003` (`A:` and `B:` mounted!). Zero SD writes, zero flash writes.
 
 ---
 
@@ -11,7 +10,7 @@
 |---|---|---|---|
 | Size | `411,504` B | `411,504` B | YES |
 | First-4 KiB FNV-1a | `e1c5b626` | `e1c5b626` | YES |
-| Full SHA-256 | `0cc7cd1f4cce3cbcc4359b3be9781bfb361f8cf828ec53cb703bee4a943e77c9` | **PENDING live probe** | Verify live! |
+| Full SHA-256 | `0cc7cd1f4cce3cbcc4359b3be9781bfb361f8cf828ec53cb703bee4a943e77c9` | `0cc7cd1f4cce3cbcc4359b3be9781bfb361f8cf828ec53cb703bee4a943e77c9` | **EXACT MATCH (LIVE VERIFIED)** |
 
 > **Important (`E0220`):** Matching size + first-4 KiB FNV-1a is strong evidence, **NOT** proof of byte-for-byte equality after offset `0x1000`. That is why the read-only live probe hashes the entire `411,504 B` file AND compares all 16-byte function prologues in live RAM before we trust any offset.
 
@@ -84,10 +83,10 @@ Decoded directly from the ARM Thumb disassembly of `0cc7cd1f...` (aligned with A
 
 ---
 
-## 5. Private-Build (`38114_05.2021081001`) Verification Gate
+## 5. Private-Build (`38114_05.2021081001`) Verification Gate — PASSED!
 
-Before writing a single line of `Fsys` writer code, run `build_fsys_audit_probe_kit.py` (read-only, zero writes, zero calls) on the camera and verify:
-- [ ] Full SHA-256 of `/usr/lib/libInfraFsys.so` on `38114_05.2021081001` (exact match vs `0cc7cd1f...` or diff identified).
-- [ ] Live `libInfraFsys.so` RX + RW segment mappings inside `im.elf` (`/proc/<im_pid>/maps`).
-- [ ] All 11 exported `Fsys_*` 16-byte prologues match live RAM byte-for-byte.
-- [ ] Live `g_fsysStatus` (`bit 0 == 1`) and `g_fsys` drive-pointer mask (`A:`–`Z:`) in shooting/standby mode.
+Live read-only verification (`a6600_fsys_probe_launch.py --run`, 2026-12-31, 6.14 s, zero SD/flash writes):
+- [x] Full SHA-256 of `/usr/lib/libInfraFsys.so` on `38114_05.2021081001`: **EXACT MATCH** (`0cc7cd1f4cce3cbcc4359b3be9781bfb361f8cf828ec53cb703bee4a943e77c9`).
+- [x] Live `libInfraFsys.so` RX + RW segment mappings inside `im.elf`: `RX_START=0x04591000 (off 0)`, `RW_START=0x045FB000 (off 0x62000)` → `RX_BIAS = RW_BIAS = 0x04591000`.
+- [x] All **11/11** exported `Fsys_*` 16-byte prologues match live RAM byte-for-byte.
+- [x] Live `g_fsysStatus = 0x0001` (bit 0 ready) and `DRIVE_MASK = 0x0003` (`A:` and `B:` mounted!).
