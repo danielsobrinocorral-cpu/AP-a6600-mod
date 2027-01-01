@@ -41,6 +41,12 @@ Single source of truth for all **live-verified** physical RAM addresses, sensor 
 | `SEQ_CTX_PA` | `0x044411CC` | `0x644411CC` | Sequence context (`+0x114` `movrec_mode`, `+0x788` SteadyShot movie state, `+0x790` manual flen) | Gyro Scan, Probe 1 |
 | `GYRO_STRUCT_PA` | `0x043D8F3C` | `0x643D8F3C` | Static/calibration gyro resource (`api_get_gyro_act_sens_rsrc`) | Gyro Scan |
 | `IBIS_AXIS_BASE_PA` | `0x04106948` | `0x64106948` | IBIS diagnostic struct (stride `0x2A8`), `IBIS_COMMON_PA = 0x0434EF4C` | Gyro Scan |
+| `CINE_ROW_BASE_PA` | `0x03E51108` | `0x63E51108` | `config_start_param_avc` (stride `0x64`): rows `0..5` = 4K, `6..7` = 120p/100p 100M (`prof 643301000107`, `mn 003c0002/00300002`), `10..14` = HD 50M | Live Scan, `c6k_probe_run1` |
+| `CINE_CH_4K_BASE_PA` | `0x03E55AA8` | `0x63E55AA8` | `create_ch` table (stride `0x28`): `0..5` 4K (`000101030507`), `6..7` 120p/100p (`0x03E55B98`, `000101020107`), `10..14` HD (`0x03E55C38`) | Live Scan, `c6k_probe_run1` |
+| `SSYC_YC_MODE_PA` | `0x04369F2C` | `0x64369F2C` | `SSYC[0]` `.bss` (`yc_mode_b0` `+0x00`, `f8` `+0x48=0x04369F74`, `11c` `+0x6C=0x04369F98`; stock `{0x295, 1}`, patched `{0x2D9, 0}` for `6K-1080`; exact `NR_WORK - 0x8014 + 0x163A4`) | `c6k_probe_run1` |
+| `SITE7_APL0_PA` | `0x0391EED4` | `0x6391EED4` | `Sequence_Movie` APL0 bypass (`8 B`, stock `013b042b1ad8e64b`, patched `002b1bd0012317e0`; 64/64 B window bit-identical to ref) | `c6k_probe_run1` |
+| `SITE8_CHROMA_PA` | `0x03686BEE` | `0x63686BEE` | `IMOLA input_image_chroma` (`2 B`, stock `0023` -> patched `0123`) | `c6k_probe_run1` |
+| `SITE9_IBUFWIDTH_PA` | `0x039EED68` | `0x639EED68` | `IMOLA InputBufferWidth ×2` when `compress == 0` (`26 B`) | `c6k_probe_run1` |
 
 ---
 
