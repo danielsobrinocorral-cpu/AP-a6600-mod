@@ -595,110 +595,254 @@ def main() -> int:
     assert r8["osd_final_nz"] == 0, f"Expected corner badge cleanly erased on MOD OFF, leftover={r8['osd_final_nz']}"
     print(f"[PASS 8/9] Persistent red corner error badge PASS ({r8['osd_mid_badge_nz']} px stayed lit after banner expired, cleanly erased on OFF)")
 
-    # 9. Synchronous POST-GPU / PRE-DISPLAY VDF Commit Hook (libObj.so + 0x0070b08a) verification!
-    #    Simulates dmpNative::WindowImpl calling 0x0070b08a(vdf_if, entries, count=1) right AFTER
-    #    GPU P3D + PPF copy has finished writing into ESRAM (0xfe33a000) and BEFORE 0x70f5dc presents
-    #    the frame to VDF/LCD. Verifies: BitmapImpl VA/geometry decode, pill+badge composite, ARM
-    #    cacheflush syscalls, relocated 12-byte prologue trampoline -> resume at 0x0070b096, SP balance!
-    mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
-    with UNI_ELF.open("rb") as f:
-        elf = ELFFile(f)
-        code = elf.get_section_by_name(".text").data()
-        syms = {s.name: s["st_value"] for s in elf.get_section_by_name(".symtab").iter_symbols() if s.name}
+    # 9. Pre-eglSwapBuffers GLES2 Zero-Flicker Hook (libObj.so + 0x007875c0) verification!
+    #    Simulates DMP EGL swap calling 0x007875c0(dpy, surf, a2, a3) BEFORE 0x7844d0 flushes P3D
+    #    + PPF DMA into ESRAM 0xfe33a000. Verifies:
+    #      (a) All 10 GLES2 8-byte prologues verified -> gles_state==1, pill+badge rendered via
+    #          glScissor+glClearColor+glClear(0x4000) inside viewport, exact GLES2 state restored,
+    #          relocated 12-byte prologue trampoline -> resume at 0x007875cc with exact SP & r4/r7!
+    #      (b) Toast + badge expiration triggers 1-frame transparent clear (0,0,0,0) & clears flags.
+    #      (c) Idle swap executes ZERO GL calls (zero overhead when nothing is on screen).
+    #      (d) Fail-closed: corrupting 1 byte of glClear prologue sets gles_state==2, 0 GL calls!
+    GLES_MOCKS = {
+        "glEnable":      (0x0076A490, bytes.fromhex("2de9f04700af0546")),
+        "glDisable":     (0x0076A700, bytes.fromhex("2de9f04700af0546")),
+        "glIsEnabled":   (0x00767E80, bytes.fromhex("2de9f04700af0546")),
+        "glScissor":     (0x00767470, bytes.fromhex("2de9f04f85b002af")),
+        "glClearColor":  (0x0076B960, bytes.fromhex("2de9f04f85b002af")),
+        "glClear":       (0x0076BA00, bytes.fromhex("2de9f04700af0546")),
+        "glColorMask":   (0x0076B7A0, bytes.fromhex("2de9f04f85b002af")),
+        "glGetIntegerv": (0x00768DD0, bytes.fromhex("2de9f04700af0e46")),
+        "glGetFloatv":   (0x007690D0, bytes.fromhex("2de9f04700af0e46")),
+        "glGetBooleanv": (0x007693E0, bytes.fromhex("2de9f04700af0e46")),
+    }
 
-    mu.mem_map(MOD_BASE, (len(code) + 4096 + 0xFFF) & ~0xFFF)
-    mu.mem_write(MOD_BASE, code)
-    bss_va = MOD_BASE + syms["__smod_bss"]
-    hook_va = MOD_BASE + syms["gyro5_vdf_commit_hook"]
+    def run_egl_hook_case(*, corrupt_gl_sig: bool = False) -> dict[str, Any]:
+        mu9 = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        with UNI_ELF.open("rb") as f:
+            elf9 = ELFFile(f)
+            code9 = elf9.get_section_by_name(".text").data()
+            syms9 = {s.name: s["st_value"] for s in elf9.get_section_by_name(".symtab").iter_symbols() if s.name}
 
-    # Apply exact TGT1 word_patch: gyro5_vdf_resume_addr = live libObj_base + 0x0070b097
-    LIBOBJ_BASE = 0x05C12000
-    RESUME_VA = LIBOBJ_BASE + 0x0070B096
-    mu.mem_write(MOD_BASE + (syms["gyro5_vdf_resume_addr"] & ~1), struct.pack("<I", RESUME_VA | 1))
+        mu9.mem_map(MOD_BASE, (len(code9) + 4096 + 0xFFF) & ~0xFFF)
+        mu9.mem_write(MOD_BASE, code9)
+        bss9 = MOD_BASE + syms9["__smod_bss"]
+        hook9_va = MOD_BASE + syms9["gyro5_egl_swap_hook"]
 
-    # Map mock libObj resume site at RESUME_VA: verifies r4==vdf_if, r8==vdf_if+8, returns 0 via pop.w {r4-r8,sb,sl,pc}!
-    # Thumb-2: movs r0, #0 (00 20); pop.w {r4, r5, r6, r7, r8, sb, sl, pc} (bd e8 f0 87)
-    mu.mem_map(RESUME_VA & ~0xFFF, 0x2000)
-    mu.mem_write(RESUME_VA, bytes.fromhex("0020bde8f087"))
+        LIBOBJ_BASE = 0x45000000
+        RESUME_VA = LIBOBJ_BASE + 0x007875CC
+        mu9.mem_write(MOD_BASE + (syms9["gyro5_egl_resume_addr"] & ~1), struct.pack("<I", RESUME_VA | 1))
 
-    OSD_ESRAM = 0x50100000
-    OSD_SZ = 0x00096000
-    mu.mem_map(OSD_ESRAM, OSD_SZ)
-    # Build mock VDF entries[0] + BitmapImpl + info struct (exact a6600 libObj.so offsets!)
-    MOCK_STRUCTS = 0x08000000
-    VDF_IF_VA = MOCK_STRUCTS + 0x0100
-    ENTRIES_VA = MOCK_STRUCTS + 0x0200
-    BMP_VA = MOCK_STRUCTS + 0x0300
-    INFO_VA = MOCK_STRUCTS + 0x0400
-    mu.mem_map(MOCK_STRUCTS, 0x2000)
-    mu.mem_write(ENTRIES_VA + 0x00, struct.pack("<HH", 640, 480))
-    mu.mem_write(ENTRIES_VA + 0x1C, struct.pack("<I", BMP_VA))
-    mu.mem_write(BMP_VA + 0x04, struct.pack("<II", INFO_VA, OSD_ESRAM))
-    mu.mem_write(INFO_VA + 0x10, struct.pack("<HH", 640, 480))       # vis_w, vis_h
-    mu.mem_write(INFO_VA + 0x18, struct.pack("<HHI", 640, 480, 1))   # alloc_w, alloc_h, fmt=1 (RGBA4444)
+        # Map mock libObj.so covering GLES2 stubs (0x767000..0x76d000) and EGL resume (0x787000..0x789000)
+        mu9.mem_map(LIBOBJ_BASE + 0x00767000, 0x7000)
+        mu9.mem_map(LIBOBJ_BASE + 0x00787000, 0x2000)
+        gl_traps: dict[int, str] = {}
+        for gname, (goff, gsig) in GLES_MOCKS.items():
+            va = LIBOBJ_BASE + goff
+            sig_b = bytearray(gsig)
+            if corrupt_gl_sig and gname == "glClear":
+                sig_b[3] ^= 0xFF
+            mu9.mem_write(va, bytes(sig_b))
+            gl_traps[va] = gname
 
-    mu.mem_map(STACK_BASE, STACK_SIZE)
-    mu.mem_map(0x0000F000, 0x2000)
-    mu.mem_write(RET_SENTINEL, b"\x00\xbf\xfe\xe7")
+        # Mock resume at 0x007875cc: reverses relocated prologue (add sp, #0x5c; movs r0, #1; pop.w {r4-r11, pc})
+        # Thumb-2: 17 b0 (add sp, #0x5c), 01 20 (movs r0, #1), bd e8 f0 8f (pop.w {r4-r11, pc})
+        mu9.mem_write(RESUME_VA, bytes.fromhex("17b00120bde8f08f"))
 
-    # Initialize shared ST BSS with active green toast + active red corner badge
-    mu.mem_write(bss_va + 0, struct.pack("<I", 0x47595235))    # magic = GYR5
-    mu.mem_write(bss_va + 20, struct.pack("<I", 1))            # active = 1
-    mu.mem_write(bss_va + 110, struct.pack("<H", 1))           # toast_active = 1
-    mu.mem_write(bss_va + 116, struct.pack("<H", 0x1B8F))      # toast_accent = GREEN
-    mu.mem_write(bss_va + 118, struct.pack("<H", 1))           # err_badge_active = 1
-    mu.mem_write(bss_va + 120, struct.pack("<Q", 999_000_000)) # toast_until_us
-    mu.mem_write(bss_va + 128, b"GYRO SAVED G0001.R5\x00")
-    mu.mem_write(bss_va + 160, b"!LOW SD\x00")
+        mu9.mem_map(STACK_BASE, STACK_SIZE)
+        mu9.mem_map(0x0000F000, 0x2000)
+        mu9.mem_write(RET_SENTINEL, b"\x00\xbf\xfe\xe7")
 
-    resume_seen = [0]
-    resume_r4_r8 = [0, 0]
-    cacheflushes = [0]
+        # Initialize shared ST BSS with active green toast + active red corner badge
+        mu9.mem_write(bss9 + 0, struct.pack("<I", 0x47595235))     # magic = GYR5
+        mu9.mem_write(bss9 + 20, struct.pack("<I", 1))             # active = 1
+        mu9.mem_write(bss9 + 110, struct.pack("<H", 1))            # toast_active = 1
+        mu9.mem_write(bss9 + 116, struct.pack("<H", 0x1B8F))       # toast_accent = GREEN
+        mu9.mem_write(bss9 + 118, struct.pack("<H", 1))            # err_badge_active = 1
+        mu9.mem_write(bss9 + 120, struct.pack("<Q", 5_000_000))    # toast_until_us = 5 s
+        mu9.mem_write(bss9 + 128, b"GYRO SAVED G0001.R5\x00")
+        mu9.mem_write(bss9 + 160, b"!LOW SD\x00")
 
-    def hook_code9(uc: Uc, addr: int, sz: int, ud: Any) -> None:
-        if addr == RET_SENTINEL:
+        gl_state = {
+            "scissor_en": 0,
+            "scissor": (1, 2, 3, 4),
+            "clear_color": (0x3F000000, 0x3E800000, 0x3E000000, 0x3F800000),
+            "color_mask": (1, 0, 1, 1),
+        }
+        gl_log: list[tuple[str, tuple[int, ...]]] = []
+        clears: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+        resume_info: list[dict[str, int]] = []
+        clock_s = [1]
+        pending_pc: list[int | None] = [None]
+
+        def hook_code9(uc: Uc, addr: int, sz: int, ud: Any) -> None:
+            if addr == RET_SENTINEL:
+                pending_pc[0] = None
+                uc.emu_stop()
+                return
+            if addr == RESUME_VA:
+                resume_info.append({
+                    "r0": uc.reg_read(UC_ARM_REG_R0),
+                    "r1": uc.reg_read(UC_ARM_REG_R1),
+                    "r2": uc.reg_read(UC_ARM_REG_R2),
+                    "r3": uc.reg_read(UC_ARM_REG_R3),
+                    "r4": uc.reg_read(UC_ARM_REG_R4),
+                    "r7": uc.reg_read(UC_ARM_REG_R7),
+                    "sp": uc.reg_read(UC_ARM_REG_SP),
+                })
+                return
+            gname = gl_traps.get(addr)
+            if gname is None:
+                return
+            r0 = uc.reg_read(UC_ARM_REG_R0)
+            r1 = uc.reg_read(UC_ARM_REG_R1)
+            r2 = uc.reg_read(UC_ARM_REG_R2)
+            r3 = uc.reg_read(UC_ARM_REG_R3)
+            lr = uc.reg_read(UC_ARM_REG_LR)
+            gl_log.append((gname, (r0, r1, r2, r3)))
+            if gname == "glIsEnabled":
+                assert r0 == 0x0C11
+                uc.reg_write(UC_ARM_REG_R0, gl_state["scissor_en"])
+            elif gname == "glEnable":
+                assert r0 == 0x0C11
+                gl_state["scissor_en"] = 1
+            elif gname == "glDisable":
+                assert r0 == 0x0C11
+                gl_state["scissor_en"] = 0
+            elif gname == "glScissor":
+                gl_state["scissor"] = (r0, r1, r2, r3)
+            elif gname == "glClearColor":
+                gl_state["clear_color"] = (r0, r1, r2, r3)
+            elif gname == "glColorMask":
+                gl_state["color_mask"] = (r0 & 1, r1 & 1, r2 & 1, r3 & 1)
+            elif gname == "glClear":
+                assert r0 == 0x4000, f"Unexpected glClear mask: {r0:#x}"
+                assert gl_state["scissor_en"] == 1
+                assert gl_state["color_mask"] == (1, 1, 1, 1)
+                sx, sy, sw, sh = gl_state["scissor"]
+                assert 0 <= sx and sx + sw <= 640 and 0 <= sy and sy + sh <= 480, f"Scissor OOB: {gl_state['scissor']}"
+                clears.append((gl_state["scissor"], gl_state["clear_color"]))
+            elif gname == "glGetIntegerv":
+                if r0 == 0x0BA2:  # GL_VIEWPORT
+                    uc.mem_write(r1, struct.pack("<4i", 0, 0, 640, 480))
+                elif r0 == 0x0C10:  # GL_SCISSOR_BOX
+                    uc.mem_write(r1, struct.pack("<4i", *gl_state["scissor"]))
+                else:
+                    raise AssertionError(f"Unexpected glGetIntegerv pname {r0:#x}")
+            elif gname == "glGetFloatv":
+                assert r0 == 0x0C22
+                uc.mem_write(r1, struct.pack("<4I", *gl_state["clear_color"]))
+            elif gname == "glGetBooleanv":
+                assert r0 == 0x0C23
+                uc.mem_write(r1, bytes(gl_state["color_mask"]))
+            pending_pc[0] = lr
             uc.emu_stop()
-        elif addr == RESUME_VA:
-            resume_seen[0] += 1
-            resume_r4_r8[0] = uc.reg_read(UC_ARM_REG_R4)
-            resume_r4_r8[1] = uc.reg_read(UC_ARM_REG_R8)
 
-    def hook_intr9(uc: Uc, intno: int, ud: Any) -> None:
-        nr = uc.reg_read(UC_ARM_REG_R7)
-        r1 = uc.reg_read(UC_ARM_REG_R1)
-        if nr == 263:
-            uc.mem_write(r1, struct.pack("<II", 1, 0))
-            uc.reg_write(UC_ARM_REG_R0, 0)
-        elif nr == 0x000F0002:
-            cacheflushes[0] += 1
-            uc.reg_write(UC_ARM_REG_R0, 0)
-        else:
-            raise RuntimeError(f"Unexpected syscall in vdf_commit_hook: {nr:#x}")
+        def hook_intr9(uc: Uc, intno: int, ud: Any) -> None:
+            nr = uc.reg_read(UC_ARM_REG_R7)
+            r1 = uc.reg_read(UC_ARM_REG_R1)
+            if nr == 263:
+                uc.mem_write(r1, struct.pack("<II", clock_s[0], 0))
+                uc.reg_write(UC_ARM_REG_R0, 0)
+            else:
+                raise RuntimeError(f"Unexpected syscall in egl_swap_hook: {nr:#x}")
 
-    mu.hook_add(UC_HOOK_CODE, hook_code9)
-    mu.hook_add(UC_HOOK_INTR, hook_intr9)
-    sp_init = STACK_BASE + STACK_SIZE - 0x200
-    mu.reg_write(UC_ARM_REG_R0, VDF_IF_VA)
-    mu.reg_write(UC_ARM_REG_R1, ENTRIES_VA)
-    mu.reg_write(UC_ARM_REG_R2, 1)
-    mu.reg_write(UC_ARM_REG_SP, sp_init)
-    mu.reg_write(UC_ARM_REG_LR, RET_SENTINEL | 1)
-    mu.emu_start(hook_va, RET_SENTINEL, count=2_000_000)
+        mu9.hook_add(UC_HOOK_CODE, hook_code9)
+        mu9.hook_add(UC_HOOK_INTR, hook_intr9)
 
-    sp_end = mu.reg_read(UC_ARM_REG_SP)
-    ret_r0 = mu.reg_read(UC_ARM_REG_R0)
-    rhits = struct.unpack("<I", bytes(mu.mem_read(bss_va + 112, 4)))[0]
-    raw9 = bytes(mu.mem_read(OSD_ESRAM, 640 * 70 * 2))
-    nz9 = sum(1 for i in range(0, len(raw9), 2) if raw9[i] or raw9[i + 1])
-    assert resume_seen[0] == 1, f"Expected orig_vdf_send resume reached once, got {resume_seen[0]}"
-    assert resume_r4_r8 == [VDF_IF_VA, VDF_IF_VA + 8], f"Relocated prologue mismatch: {resume_r4_r8}"
-    assert cacheflushes[0] == 2, f"Expected 2 ARM cacheflush calls (pill+badge), got {cacheflushes[0]}"
-    assert sp_end == sp_init and ret_r0 == 0, f"Stack/ret mismatch: sp={sp_end:#x}/{sp_init:#x} r0={ret_r0}"
-    assert rhits == 1, f"Expected render_hook_hits=1, got {rhits}"
-    assert nz9 == (380 * 30 + 112 * 22), f"Expected exact pill+badge composite (13864 px), got {nz9}"
-    print(f"[PASS 9/9] Synchronous POST-GPU VDF Commit Hook (0x70b08a) PASS (BitmapImpl VA+cacheflush+trampoline, {nz9} px!)")
+        def invoke_swap() -> tuple[int, int]:
+            sp_init = STACK_BASE + STACK_SIZE - 0x200
+            mu9.reg_write(UC_ARM_REG_R0, 0x11110001)
+            mu9.reg_write(UC_ARM_REG_R1, 0x22220002)
+            mu9.reg_write(UC_ARM_REG_R2, 0x33330003)
+            mu9.reg_write(UC_ARM_REG_R3, 0x44440004)
+            mu9.reg_write(UC_ARM_REG_SP, sp_init)
+            mu9.reg_write(UC_ARM_REG_LR, RET_SENTINEL | 1)
+            pc9 = hook9_va
+            while True:
+                pending_pc[0] = None
+                mu9.emu_start(pc9, RET_SENTINEL, count=2_000_000)
+                if pending_pc[0] is None:
+                    break
+                pc9 = pending_pc[0]
+            assert mu9.reg_read(UC_ARM_REG_SP) == sp_init, "SP imbalance in gyro5_egl_swap_hook!"
+            return mu9.reg_read(UC_ARM_REG_R0), sp_init
 
-    print("ALL 9/9 GYROLOG V5 STREAMING ON-CARD + POST-GPU VDF COMMIT UNICORN TESTS PASSED!")
+        # Swap #1: active pill + badge (or fail-closed sig mismatch)
+        ret1, _ = invoke_swap()
+        assert ret1 == 1
+        snap1 = {
+            "gl_calls": len(gl_log),
+            "clears": len(clears),
+            "gl_state": dict(gl_state),
+            "resume": dict(resume_info[-1]),
+            "rhits": struct.unpack("<I", bytes(mu9.mem_read(bss9 + 112, 4)))[0],
+            "gl_draws": struct.unpack("<I", bytes(mu9.mem_read(bss9 + 176, 4)))[0],
+            "gles_state": mu9.mem_read(bss9 + 180, 1)[0],
+            "gl_pill_drawn": mu9.mem_read(bss9 + 181, 1)[0],
+            "gl_badge_drawn": mu9.mem_read(bss9 + 182, 1)[0],
+        }
+        if corrupt_gl_sig:
+            return {"snap1": snap1}
+
+        # Swap #2: expire toast (clock=6s > 5s) + clear err_badge -> exactly 2 transparent clears (0,0,0,0)!
+        clock_s[0] = 6
+        mu9.mem_write(bss9 + 118, struct.pack("<H", 0))  # err_badge_active = 0
+        clears.clear()
+        gl_log.clear()
+        ret2, _ = invoke_swap()
+        assert ret2 == 1
+        snap2 = {
+            "gl_calls": len(gl_log),
+            "clears": list(clears),
+            "gl_state": dict(gl_state),
+            "gl_draws": struct.unpack("<I", bytes(mu9.mem_read(bss9 + 176, 4)))[0],
+            "gl_pill_drawn": mu9.mem_read(bss9 + 181, 1)[0],
+            "gl_badge_drawn": mu9.mem_read(bss9 + 182, 1)[0],
+        }
+
+        # Swap #3: completely idle -> ZERO GL calls!
+        clears.clear()
+        gl_log.clear()
+        ret3, _ = invoke_swap()
+        assert ret3 == 1
+        snap3 = {
+            "gl_calls": len(gl_log),
+            "rhits": struct.unpack("<I", bytes(mu9.mem_read(bss9 + 112, 4)))[0],
+            "gl_draws": struct.unpack("<I", bytes(mu9.mem_read(bss9 + 176, 4)))[0],
+        }
+        return {"snap1": snap1, "snap2": snap2, "snap3": snap3}
+
+    eg = run_egl_hook_case(corrupt_gl_sig=False)
+    s1, s2, s3 = eg["snap1"], eg["snap2"], eg["snap3"]
+    assert s1["gles_state"] == 1 and s1["gl_draws"] == 1 and s1["rhits"] == 1
+    assert s1["gl_pill_drawn"] == 1 and s1["gl_badge_drawn"] == 1
+    assert s1["clears"] >= 20, f"Expected pill+badge+glyph glClears >= 20, got {s1['clears']}"
+    assert s1["gl_state"] == {
+        "scissor_en": 0,
+        "scissor": (1, 2, 3, 4),
+        "clear_color": (0x3F000000, 0x3E800000, 0x3E000000, 0x3F800000),
+        "color_mask": (1, 0, 1, 1),
+    }, f"GLES2 state NOT cleanly restored: {s1['gl_state']}"
+    assert s1["resume"]["r0"] == 0x11110001 and s1["resume"]["r1"] == 0x22220002
+    assert s1["resume"]["r2"] == 0x33330003 and s1["resume"]["r3"] == 0x44440004
+    assert s1["resume"]["r4"] == 0xFFFFFFFF and s1["resume"]["r7"] == s1["resume"]["sp"] + 0x18
+
+    assert len(s2["clears"]) == 2 and all(c[1] == (0, 0, 0, 0) for c in s2["clears"]), f"Expected 2 transparent clears: {s2['clears']}"
+    assert s2["gl_pill_drawn"] == 0 and s2["gl_badge_drawn"] == 0 and s2["gl_draws"] == 2
+    assert s2["gl_state"] == s1["gl_state"]
+
+    assert s3["gl_calls"] == 0 and s3["rhits"] == 3 and s3["gl_draws"] == 2
+
+    eg_bad = run_egl_hook_case(corrupt_gl_sig=True)["snap1"]
+    assert eg_bad["gles_state"] == 2 and eg_bad["gl_draws"] == 0 and eg_bad["gl_calls"] == 0
+
+    print(
+        f"[PASS 9/9] Pre-eglSwapBuffers GLES2 Hook (0x7875c0) PASS "
+        f"(10/10 sigs, {s1['clears']} glClears, state restored, 1-frame clear, idle=0 GL, fail-closed OK!)"
+    )
+
+    print("ALL 9/9 GYROLOG V5 STREAMING ON-CARD + PRE-EGLSWAPBUFFERS GLES2 UNICORN TESTS PASSED!")
     return 0
 
 

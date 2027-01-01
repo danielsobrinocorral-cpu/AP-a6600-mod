@@ -138,8 +138,8 @@ class CineEmu:
         self.items = []
         p = sm_off + 12
         for _ in range(n_items):
-            idx, nopts, lbl, opts = struct.unpack_from("<BB2x24s108s", mod_bytes, p)
-            self.items.append((lbl.split(b"\x00", 1)[0].decode("ascii"), idx, nopts))
+            nopts, def_idx, lbl, opts = struct.unpack_from("<BB2x24s108s", mod_bytes, p)
+            self.items.append((lbl.split(b"\x00", 1)[0].decode("ascii"), nopts, def_idx))
             p += 136
 
         self.ram = ram
@@ -160,7 +160,7 @@ class CineEmu:
         mu.mem_map(MOD_BASE, total)
         mu.mem_write(MOD_BASE, self.code)
         # Seed default submenu cfg values into BSS
-        for i, (_lbl, def_idx, _nopts) in enumerate(self.items):
+        for i, (_lbl, _nopts, def_idx) in enumerate(self.items):
             mu.mem_write(MOD_BASE + len(self.code) + self.cfg_bss_off + i, bytes([def_idx]))
         mu.mem_map(STACK - 0x4000, 0x8000)
         mu.mem_map(STOP, 0x1000)
@@ -292,16 +292,29 @@ def main() -> None:
 
     # 1. Submenu structure
     assert emu.name == "Cine422" and emu.n_items == 5
-    assert [x[0] for x in emu.items] == ["Video Mode", "4K/6K Rate", "100p Mode", "GOP", "Debayer"]
-    print("TEST 1 PASS: SMOD v2 + 5-item SMNU submenu verified")
+    assert [x[0] for x in emu.items] == ["Video Mode", "4K/6K Rate", "100p Rate", "GOP", "Debayer"]
+    assert [x[1] for x in emu.items] == [4, 4, 2, 3, 2]
+    assert [x[2] for x in emu.items] == [0, 0, 0, 2, 1]
+    print("TEST 1 PASS: SMOD v2 + clean 5-item SMNU submenu verified")
 
     # 2. Mode 0 (Stock 420) leaves everything stock
     line = emu.call(emu.on_off)
     assert "st=ok" in line and emu.ram == stock, f"Mode 0 modified RAM! {line}"
     print("TEST 2 PASS: Mode 0 Stock 420 leaves RAM 100% stock:", line)
 
-    # 3. Mode 1 (4K 10b 420 @ 240M)
+    # 3. Mode 1 (4K 8b 420 @ 240M): stock 8b 4:2:0 profile + 240M bitrate, HD/6K-1080/100p untouched (in-camera playable!)
     emu.set_cfg(1, 3, 0, 2, 1)
+    line = emu.call(emu.cfg_off)
+    assert "st=ok" in line
+    assert emu.ram[(ROW0_PA - AVCAM_PA) + 0x25 : (ROW0_PA - AVCAM_PA) + 0x2B] == bytes.fromhex("643301000507")
+    assert emu.ram[(CH0_PA - AVCAM_PA) : (CH0_PA - AVCAM_PA) + 6] == bytes.fromhex("000101030507")
+    assert struct.unpack_from("<I", emu.ram, (ROW0_PA - AVCAM_PA) + 0x38)[0] == 0x003780FB  # 240M
+    assert emu.ram[(ROW0_PA - AVCAM_PA) + 10 * 0x64 + 0x25 : (ROW0_PA - AVCAM_PA) + 10 * 0x64 + 0x2B] == bytes.fromhex("642a01000507")  # HD stock!
+    assert emu.ram[SITE7_PA - AVCAM_PA : SITE7_PA - AVCAM_PA + 8] == SITE7_STK  # 6K-1080 untouched!
+    print("TEST 3 PASS: Mode 1 4K 8b 420 @ 240M (in-camera playable) verified:", line)
+
+    # 4. Mode 2 (4K 10b 420 @ 240M)
+    emu.set_cfg(2, 3, 0, 2, 1)
     line = emu.call(emu.cfg_off)
     assert "st=ok" in line
     assert emu.ram[(ROW0_PA - AVCAM_PA) + 0x25 : (ROW0_PA - AVCAM_PA) + 0x2B] == bytes.fromhex("6e3301010406")
@@ -309,10 +322,10 @@ def main() -> None:
     assert emu.ram[(ROW0_PA - AVCAM_PA) + 10 * 0x64 + 0x25 : (ROW0_PA - AVCAM_PA) + 10 * 0x64 + 0x2B] == bytes.fromhex("7a3302010406")
     assert emu.ram[SITE7_PA - AVCAM_PA : SITE7_PA - AVCAM_PA + 8] == SITE7_STK  # 6K-1080 untouched!
     assert emu.ram[(ROW0_PA - AVCAM_PA) + 6 * 0x64 + 0x25 : (ROW0_PA - AVCAM_PA) + 6 * 0x64 + 0x2B] == bytes.fromhex("643301000107")  # 100p untouched!
-    print("TEST 3 PASS: Mode 1 4K 10b 420 @ 240M + HD 10b 422 verified:", line)
+    print("TEST 4 PASS: Mode 2 4K 10b 420 @ 240M + HD 10b 422 verified:", line)
 
-    # 4. Mode 2 (6K-1080 10b @ 150M)
-    emu.set_cfg(2, 1, 0, 2, 1)
+    # 5. Mode 3 (6K-1080 10b @ 150M)
+    emu.set_cfg(3, 1, 0, 2, 1)
     line = emu.call(emu.cfg_off)
     assert "st=ok" in line
     for pa in SSYC_PAS:
@@ -323,10 +336,10 @@ def main() -> None:
     assert emu.ram[(ROW0_PA - AVCAM_PA) + 0x25 : (ROW0_PA - AVCAM_PA) + 0x2B] == bytes.fromhex("7a3302010406")
     assert emu.ram[(CH0_PA - AVCAM_PA) : (CH0_PA - AVCAM_PA) + 6] == bytes.fromhex("010201030406")
     assert struct.unpack_from("<I", emu.ram, (ROW0_PA - AVCAM_PA) + 0x38)[0] == 0x0022B09C  # 150M
-    print("TEST 4 PASS: Mode 2 6K-1080 10b @ 150M (all 9 sites + 4K/HD 4:2:2) verified:", line)
+    print("TEST 5 PASS: Mode 3 6K-1080 10b @ 150M (all 9 sites + 4K/HD 4:2:2) verified:", line)
 
-    # 5. Switch 6K-1080 -> 4K 10b 420 restores all 9 sites to stock!
-    emu.set_cfg(1, 1, 0, 2, 1)
+    # 6. Switch 6K-1080 -> 4K 10b 420 restores all 9 sites to stock!
+    emu.set_cfg(2, 1, 0, 2, 1)
     line = emu.call(emu.cfg_off)
     assert "st=ok" in line
     for pa in SSYC_PAS:
@@ -334,55 +347,53 @@ def main() -> None:
     assert emu.ram[SITE7_PA - AVCAM_PA : SITE7_PA - AVCAM_PA + 8] == SITE7_STK
     assert emu.ram[SITE8_PA - AVCAM_PA : SITE8_PA - AVCAM_PA + 2] == SITE8_STK
     assert emu.ram[SITE9_PA - AVCAM_PA : SITE9_PA - AVCAM_PA + 26] == SITE9_STK
-    print("TEST 5 PASS: Switching 6K-1080 -> 4K 10b 420 restores all 9 6K-1080 sites bit-exact:", line)
+    print("TEST 6 PASS: Switching 6K-1080 -> 4K 10b 420 restores all 9 6K-1080 sites bit-exact:", line)
 
-    # 6. 100p Mode transitions (rows 6..7)
-    for p100, exp_prof, exp_ch, exp_tgt in (
-        (1, "7a3302010406", "010201020406", 0x00172068),  # 10b 422 100M
-        (2, "7a3302010406", "010201020406", 0x0022B09C),  # 10b 422 150M
-        (3, "643301000107", "000101020107", 0x0022B09C),  # 420 150M
-        (0, "643301000107", "000101020107", 0x00172068),  # Stock 100M
+    # 7. 100p Rate transitions (rows 6..7 stay stock 8-bit 4:2:0; only bitrate toggles 100M <-> 150M!)
+    for p100, exp_tgt in (
+        (1, 0x0022B09C),  # 150 Mbps clean 8-bit 4:2:0
+        (0, 0x00172068),  # Stock 100M
     ):
-        emu.set_cfg(2, 2, p100, 1, 0)  # combine with 6K-1080 + 200M + Short GOP + DCV Soft 50%
+        emu.set_cfg(3, 2, p100, 1, 0)  # combine with 6K-1080 + 200M + Short GOP + DCV Soft 50%
         line = emu.call(emu.cfg_off)
         assert "st=ok" in line, f"p100={p100} failed: {line}"
         for k in range(2):
             o = (ROW0_PA - AVCAM_PA) + (6 + k) * 0x64
             co = (CH100P_PA - AVCAM_PA) + k * 0x28
-            assert emu.ram[o + 0x25 : o + 0x2B] == bytes.fromhex(exp_prof)
-            assert emu.ram[co : co + 6] == bytes.fromhex(exp_ch)
+            assert emu.ram[o + 0x25 : o + 0x2B] == bytes.fromhex("643301000107")
+            assert emu.ram[co : co + 6] == bytes.fromhex("000101020107")
             assert struct.unpack_from("<I", emu.ram, o + 0x38)[0] == exp_tgt
     assert len(emu.mounts) == 3, f"Expected 3 DCV bind mounts, got {emu.mounts}"
-    print("TEST 6 PASS: All 4 100p Mode tiers + DCV Soft 50% bind mounts verified")
+    print("TEST 7 PASS: Clean 100p Rate (100M <-> 150M 8b 4:2:0) + DCV Soft 50% bind mounts verified")
 
-    # 7. OFF restores 100% of RAM AND unmounts all 3 DCV tables!
-    emu.set_cfg(2, 3, 2, 0, 0)
+    # 8. OFF restores 100% of RAM AND unmounts all 3 DCV tables!
+    emu.set_cfg(3, 3, 1, 0, 0)
     assert "st=ok" in emu.call(emu.cfg_off)
     line = emu.call(emu.off_off)
     assert "st=ok" in line and "dcv=uuu" in line, line
     assert len(emu.mounts) == 0
     assert emu.ram == stock, "OFF did NOT restore RAM bit-for-bit to stock!"
-    print("TEST 7 PASS: OFF restores 100% of RAM + unmounts all DCV tables bit-exact:", line)
+    print("TEST 8 PASS: OFF restores 100% of RAM + unmounts all DCV tables bit-exact:", line)
 
-    # 8. Fail-closed checks (wrong ORIL, corrupted SITE7, corrupted SSYC, corrupted ROW6)
+    # 9. Fail-closed checks (wrong ORIL, corrupted SITE7, corrupted SSYC, corrupted ROW6)
     bad_oril = bytearray(stock)
     struct.pack_into("<I", bad_oril, 0xB8, 0x644F7A00)
     e_bad = CineEmu(mod_bytes, bad_oril)
-    e_bad.set_cfg(2, 1, 2, 0, 1)
+    e_bad.set_cfg(3, 1, 1, 0, 1)
     assert "st=oril_err" in e_bad.call(e_bad.on_off)
     assert e_bad.ram == bad_oril
 
     bad_s7 = bytearray(stock)
     bad_s7[SITE7_PA - AVCAM_PA] ^= 0xFF
     e_s7 = CineEmu(mod_bytes, bad_s7)
-    e_s7.set_cfg(2, 1, 0, 2, 1)
+    e_s7.set_cfg(3, 1, 0, 2, 1)
     assert "st=preflight_err" in e_s7.call(e_s7.on_off)
     assert e_s7.ram == bad_s7
 
     bad_ssyc = bytearray(stock)
     bad_ssyc[SSYC_PAS[1] - AVCAM_PA] ^= 0xFF
     e_ss = CineEmu(mod_bytes, bad_ssyc)
-    e_ss.set_cfg(2, 1, 0, 2, 1)
+    e_ss.set_cfg(3, 1, 0, 2, 1)
     assert "st=write_err_rb" in e_ss.call(e_ss.on_off)
     assert e_ss.ram == bad_ssyc
 
@@ -392,9 +403,9 @@ def main() -> None:
     e_r6.set_cfg(0, 0, 1, 2, 1)
     assert "st=preflight_err" in e_r6.call(e_r6.on_off)
     assert e_r6.ram == bad_r6
-    print("TEST 8 PASS: All 4 fail-closed guards (ORIL, SITE7, SSYC, ROW6) verified (0 bytes written)")
+    print("TEST 9 PASS: All 4 fail-closed guards (ORIL, SITE7, SSYC, ROW6) verified (0 bytes written)")
 
-    # 9. TAR + libJit integrity
+    # 10. TAR + libJit integrity
     tar_bytes = TAR_PATH.read_bytes()
     tar_sha = hashlib.sha256(tar_bytes).hexdigest()
     assert tar_sha.encode("ascii") in SO_PATH.read_bytes()
@@ -404,8 +415,8 @@ def main() -> None:
             "GyroLogV5_a6600_20210810.mod",
             "Cine422_a6600_20210810.mod",
         ]
-    print("TEST 9 PASS: Combo TAR + libJit SHA-256 pinning verified")
-    print("ALL 9/9 UNICORN TESTS PASS!")
+    print("TEST 10 PASS: Combo TAR + libJit SHA-256 pinning verified")
+    print("ALL 10/10 UNICORN TESTS PASS!")
 
 
 if __name__ == "__main__":

@@ -277,11 +277,17 @@ typedef struct {
     volatile uint64_t toast_until_us;   /* +120 : monotonic expiry timestamp */
     char     toast_text[32];     /* +128 : shared pill text (UI hook + worker) */
     char     err_tag[16];        /* +160 : shared persistent corner badge text */
-    uint32_t pad[20];            /* +176..255 */
+    volatile uint32_t gl_draws;  /* +176 : count of pre-eglSwapBuffers GLES2 draws */
+    volatile uint8_t  gles_state;/* +180 : 0=uninit, 1=verified, 2=sig_mismatch */
+    volatile uint8_t  gl_pill_drawn;  /* +181 : 1 if pill was drawn into GL backbuffer */
+    volatile uint8_t  gl_badge_drawn; /* +182 : 1 if badge was drawn into GL backbuffer */
+    uint8_t  gl_pad;             /* +183 */
+    uint32_t pad[18];            /* +184..255 */
 } gyro5_state_t;
 
-extern uint32_t gyro5_orig_vdf_send(void *vdf_if, void *entries, uint32_t count)
+extern uint32_t gyro5_orig_egl_swap(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
     __attribute__((visibility("hidden")));
+extern uint32_t gyro5_egl_resume_addr __attribute__((visibility("hidden")));
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define ST ((gyro5_state_t *)__smod_bss)
@@ -699,55 +705,239 @@ static void osd_tick_toast(osd_toast_t *t) {
     }
 }
 
-/* ---- Synchronous POST-GPU / PRE-DISPLAY VDF Commit Hook (libObj.so + 0x0070b08a) ----
- * Called by dmpNative::WindowImpl (0x70c2d8) AFTER DMP SMAPH-S30 GPU P3D + PPF copy has
- * 100% finished writing Sony's HUD into entries[i].bmp->va, and IMMEDIATELY BEFORE
- * 0x70f5dc sends the OSD frame to av-cam/VDF for LCD/EVF presentation!
- * Zero /proc/self/maps parsing per frame, exact active BitmapImpl VA/geometry, ARM cacheflush! */
-__attribute__((visibility("default")))
-uint32_t gyro5_vdf_commit_hook(void *vdf_if, void *entries, uint32_t count) {
-    if (ST->magic == GYRO5_MAGIC && ST->active) {
-        ST->render_hook_hits++;
-        if (ST->toast_active || ST->err_badge_active) {
-            if (ST->toast_active && ST->toast_until_us != 0ULL && mono_us() >= ST->toast_until_us) {
-                ST->toast_until_us = 0ULL;
-                ST->toast_active = 0u;
-            }
-            if ((ST->toast_active || ST->err_badge_active) && is_user_ptr((uint32_t)(uintptr_t)entries) && count > 0u) {
-                uint32_t n = (count > 2u) ? 2u : count;
-                for (uint32_t i = 0u; i < n; i++) {
-                    uint32_t ent = (uint32_t)(uintptr_t)entries + i * 32u;
-                    uint32_t bmp = rd32_le((const volatile uint8_t *)(uintptr_t)(ent + 0x1Cu));
-                    if (!is_user_ptr(bmp)) continue;
-                    uint32_t info = rd32_le((const volatile uint8_t *)(uintptr_t)(bmp + 0x04u));
-                    uint32_t va   = rd32_le((const volatile uint8_t *)(uintptr_t)(bmp + 0x08u));
-                    if (!is_user_ptr(info) || !is_user_ptr(va)) continue;
-                    uint32_t fmt     = rd32_le((const volatile uint8_t *)(uintptr_t)(info + 0x1Cu));
-                    uint32_t vis_w   = rd16_le((const volatile uint8_t *)(uintptr_t)(info + 0x10u));
-                    uint32_t vis_h   = rd16_le((const volatile uint8_t *)(uintptr_t)(info + 0x12u));
-                    uint32_t alloc_w = rd16_le((const volatile uint8_t *)(uintptr_t)(info + 0x18u));
-                    if (fmt != 1u || vis_w < 320u || vis_w > 1280u || vis_h < 240u || vis_h > 1024u) continue;
-                    if (alloc_w < vis_w || alloc_w > 2048u) continue;
+/* ---- Pre-eglSwapBuffers GLES2 Zero-Flicker Overlay (libObj.so + 0x007875c0) ----
+ * Hooks DMP EGL swap entry (0x007875c0) IMMEDIATELY BEFORE GPU flush & PPF DMA copy (0x7844d0)
+ * into ESRAM 0xfe33a000 (Live View) / 0x23a80000 (Menu). Uses libObj.so's statically linked
+ * OpenGL ES 2.0 functions (all 10 verified fail-closed against exact 8-byte prologues!) so the
+ * GPU composites Sony's HUD + our pill/badge into one single atomic PPF DMA frame — ZERO flicker! */
+#define GLES_OFF_ENABLE         0x0076a490u
+#define GLES_OFF_DISABLE        0x0076a700u
+#define GLES_OFF_IS_ENABLED     0x00767e80u
+#define GLES_OFF_SCISSOR        0x00767470u
+#define GLES_OFF_CLEAR_COLOR    0x0076b960u
+#define GLES_OFF_CLEAR          0x0076ba00u
+#define GLES_OFF_COLOR_MASK     0x0076b7a0u
+#define GLES_OFF_GET_INTEGERV   0x00768dd0u
+#define GLES_OFF_GET_FLOATV     0x007690d0u
+#define GLES_OFF_GET_BOOLEANV   0x007693e0u
+#define EGL_SWAP_RESUME_OFF     0x007875CCu
 
-                    if (i == 0u) {
-                        ST->osd_a = va;
-                        ST->osd_w = (uint16_t)vis_w;
-                        ST->osd_h = (uint16_t)vis_h;
-                        ST->osd_stride_px = (uint16_t)alloc_w;
-                    } else {
-                        ST->osd_b = va;
-                    }
-                    if (ST->toast_active) {
-                        osd_draw_pill_to(va, vis_w, vis_h, alloc_w, ST->toast_text, ST->toast_accent, 0);
-                    }
-                    if (ST->err_badge_active) {
-                        osd_draw_err_badge_to(va, vis_w, vis_h, alloc_w, ST->err_tag, 0);
-                    }
+typedef void    (*gl_enable_t)(uint32_t cap);
+typedef void    (*gl_disable_t)(uint32_t cap);
+typedef uint8_t (*gl_is_enabled_t)(uint32_t cap);
+typedef void    (*gl_scissor_t)(int32_t x, int32_t y, int32_t w, int32_t h);
+typedef void    (*gl_clear_color_t)(uint32_t r, uint32_t g, uint32_t b, uint32_t a);
+typedef void    (*gl_clear_t)(uint32_t mask);
+typedef void    (*gl_color_mask_t)(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+typedef void    (*gl_get_iv_t)(uint32_t pname, int32_t *params);
+typedef void    (*gl_get_fv_t)(uint32_t pname, uint32_t *params);
+typedef void    (*gl_get_bv_t)(uint32_t pname, uint8_t *params);
+
+typedef struct {
+    gl_enable_t      enable;
+    gl_disable_t     disable;
+    gl_is_enabled_t  is_enabled;
+    gl_scissor_t     scissor;
+    gl_clear_color_t clear_color;
+    gl_clear_t       clear;
+    gl_color_mask_t  color_mask;
+    gl_get_iv_t      get_iv;
+    gl_get_fv_t      get_fv;
+    gl_get_bv_t      get_bv;
+} gles_api_t;
+
+typedef struct {
+    uint32_t off;
+    uint8_t  sig[8];
+} gles_sig_t;
+
+static const gles_sig_t GLES_SIGS[10] = {
+    { GLES_OFF_ENABLE,       {0x2d,0xe9,0xf0,0x47,0x00,0xaf,0x05,0x46} },
+    { GLES_OFF_DISABLE,      {0x2d,0xe9,0xf0,0x47,0x00,0xaf,0x05,0x46} },
+    { GLES_OFF_IS_ENABLED,   {0x2d,0xe9,0xf0,0x47,0x00,0xaf,0x05,0x46} },
+    { GLES_OFF_SCISSOR,      {0x2d,0xe9,0xf0,0x4f,0x85,0xb0,0x02,0xaf} },
+    { GLES_OFF_CLEAR_COLOR,  {0x2d,0xe9,0xf0,0x4f,0x85,0xb0,0x02,0xaf} },
+    { GLES_OFF_CLEAR,        {0x2d,0xe9,0xf0,0x47,0x00,0xaf,0x05,0x46} },
+    { GLES_OFF_COLOR_MASK,   {0x2d,0xe9,0xf0,0x4f,0x85,0xb0,0x02,0xaf} },
+    { GLES_OFF_GET_INTEGERV, {0x2d,0xe9,0xf0,0x47,0x00,0xaf,0x0e,0x46} },
+    { GLES_OFF_GET_FLOATV,   {0x2d,0xe9,0xf0,0x47,0x00,0xaf,0x0e,0x46} },
+    { GLES_OFF_GET_BOOLEANV, {0x2d,0xe9,0xf0,0x47,0x00,0xaf,0x0e,0x46} },
+};
+
+static int gles_bind(gles_api_t *gl) {
+    uint32_t resume = gyro5_egl_resume_addr & ~1u;
+    if (resume <= EGL_SWAP_RESUME_OFF) return 0;
+    uint32_t base = resume - EGL_SWAP_RESUME_OFF;
+    if (!is_user_ptr(base)) return 0;
+    if (ST->gles_state == 2u) return 0;
+    if (ST->gles_state == 0u) {
+#ifndef UNICORN_SKIP_GLES_SIG
+        for (uint32_t i = 0u; i < 10u; i++) {
+            const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)(base + GLES_SIGS[i].off);
+            for (uint32_t j = 0u; j < 8u; j++) {
+                if (p[j] != GLES_SIGS[i].sig[j]) {
+                    ST->gles_state = 2u;
+                    return 0;
+                }
+            }
+        }
+#endif
+        ST->gles_state = 1u;
+    }
+    gl->enable      = (gl_enable_t)(uintptr_t)((base + GLES_OFF_ENABLE) | 1u);
+    gl->disable     = (gl_disable_t)(uintptr_t)((base + GLES_OFF_DISABLE) | 1u);
+    gl->is_enabled  = (gl_is_enabled_t)(uintptr_t)((base + GLES_OFF_IS_ENABLED) | 1u);
+    gl->scissor     = (gl_scissor_t)(uintptr_t)((base + GLES_OFF_SCISSOR) | 1u);
+    gl->clear_color = (gl_clear_color_t)(uintptr_t)((base + GLES_OFF_CLEAR_COLOR) | 1u);
+    gl->clear       = (gl_clear_t)(uintptr_t)((base + GLES_OFF_CLEAR) | 1u);
+    gl->color_mask  = (gl_color_mask_t)(uintptr_t)((base + GLES_OFF_COLOR_MASK) | 1u);
+    gl->get_iv      = (gl_get_iv_t)(uintptr_t)((base + GLES_OFF_GET_INTEGERV) | 1u);
+    gl->get_fv      = (gl_get_fv_t)(uintptr_t)((base + GLES_OFF_GET_FLOATV) | 1u);
+    gl->get_bv      = (gl_get_bv_t)(uintptr_t)((base + GLES_OFF_GET_BOOLEANV) | 1u);
+    return 1;
+}
+
+static void gles_fill_rect(const gles_api_t *gl, uint32_t fb_h,
+                           uint32_t x, uint32_t y, uint32_t rw, uint32_t rh,
+                           uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    if (rw == 0u || rh == 0u || y + rh > fb_h) return;
+    gl->scissor((int32_t)x, (int32_t)(fb_h - y - rh), (int32_t)rw, (int32_t)rh);
+    gl->clear_color(r, g, b, a);
+    gl->clear(0x4000u);
+}
+
+static void gles_draw_text(const gles_api_t *gl, uint32_t fb_h,
+                           uint32_t sx, uint32_t sy, uint32_t max_x,
+                           uint32_t pitch, const char *text, uint32_t max_len) {
+    gl->clear_color(0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u); /* 1,1,1,1 */
+    for (uint32_t i = 0u; i < max_len && text[i] && sx + 10u <= max_x; i++, sx += pitch) {
+        const uint8_t *g = osd_glyph5x7(text[i]);
+        for (uint32_t ry = 0u; ry < 7u; ry++) {
+            uint32_t cx = 0u;
+            while (cx < 5u) {
+                while (cx < 5u && !((g[cx] >> ry) & 1u)) cx++;
+                if (cx >= 5u) break;
+                uint32_t rs = cx;
+                while (cx < 5u && ((g[cx] >> ry) & 1u)) cx++;
+                uint32_t px = sx + (rs << 1);
+                uint32_t py = sy + (ry << 1);
+                uint32_t pw = (cx - rs) << 1;
+                if (py + 2u <= fb_h) {
+                    gl->scissor((int32_t)px, (int32_t)(fb_h - py - 2u), (int32_t)pw, 2);
+                    gl->clear(0x4000u);
                 }
             }
         }
     }
-    return gyro5_orig_vdf_send(vdf_if, entries, count);
+}
+
+static void gles_draw_pill(const gles_api_t *gl, uint32_t w, uint32_t h,
+                           const char *text, uint16_t accent, int clear) {
+    uint32_t bw = (w >= 420u) ? 380u : (w - 32u);
+    uint32_t bh = 30u;
+    uint32_t bx = (w - bw) >> 1;
+    uint32_t by = 32u;
+    if (by + bh >= h) return;
+    if (clear) {
+        gles_fill_rect(gl, h, bx, by, bw, bh, 0u, 0u, 0u, 0u);
+        return;
+    }
+    /* Accent outer border + left bar, then dark charcoal interior (2 glClears total!) */
+    uint32_t ar = (accent == OSD_COL_RED) ? 0x3F666666u : 0x3E000000u; /* 0.90 vs 0.125 */
+    uint32_t ag = (accent == OSD_COL_RED) ? 0x3E4CCCCDu : 0x3F4CCCCDu; /* 0.20 vs 0.80  */
+    uint32_t ab = (accent == OSD_COL_RED) ? 0x3E4CCCCDu : 0x3F000000u; /* 0.20 vs 0.50  */
+    gles_fill_rect(gl, h, bx, by, bw, bh, ar, ag, ab, 0x3F800000u);
+    gles_fill_rect(gl, h, bx + 8u, by + 2u, bw - 10u, bh - 4u,
+                   0x3DB851ECu, 0x3DB851ECu, 0x3E000000u, 0x3F666666u);
+    if (text && text[0]) {
+        uint32_t len = 0u;
+        while (text[len] && len < 28u) len++;
+        uint32_t tw = len * 12u;
+        uint32_t sx = bx + 12u + ((bw > tw + 16u) ? ((bw - 16u - tw) >> 1) : 0u);
+        gles_draw_text(gl, h, sx, by + 8u, bx + bw - 4u, 12u, text, len);
+    }
+}
+
+static void gles_draw_badge(const gles_api_t *gl, uint32_t w, uint32_t h,
+                            const char *tag, int clear) {
+    uint32_t bw = 112u, bh = 22u;
+    uint32_t bx = w - bw - 12u;
+    uint32_t by = 8u;
+    if (clear) {
+        gles_fill_rect(gl, h, bx, by, bw, bh, 0u, 0u, 0u, 0u);
+        return;
+    }
+    gles_fill_rect(gl, h, bx, by, bw, bh, 0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u);
+    gles_fill_rect(gl, h, bx + 1u, by + 1u, bw - 2u, bh - 2u,
+                   0x3F666666u, 0x3E4CCCCDu, 0x3E4CCCCDu, 0x3F800000u);
+    if (tag && tag[0]) {
+        uint32_t len = 0u;
+        while (tag[len] && len < 10u) len++;
+        uint32_t tw = len * 10u;
+        uint32_t sx = bx + ((bw > tw) ? ((bw - tw) >> 1) : 3u);
+        gles_draw_text(gl, h, sx, by + 4u, bx + bw - 2u, 10u, tag, len);
+    }
+}
+
+__attribute__((visibility("default")))
+uint32_t gyro5_egl_swap_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    if (ST->magic == GYRO5_MAGIC && ST->active) {
+        ST->render_hook_hits++;
+        if (ST->toast_active && ST->toast_until_us != 0ULL && mono_us() >= ST->toast_until_us) {
+            ST->toast_until_us = 0ULL;
+            ST->toast_active = 0u;
+        }
+        int need_pill_draw  = (ST->toast_active != 0u);
+        int need_pill_clr   = (!need_pill_draw && ST->gl_pill_drawn != 0u);
+        int need_badge_draw = (ST->err_badge_active != 0u);
+        int need_badge_clr  = (!need_badge_draw && ST->gl_badge_drawn != 0u);
+
+        if (need_pill_draw || need_pill_clr || need_badge_draw || need_badge_clr) {
+            gles_api_t gl;
+            if (gles_bind(&gl)) {
+                uint8_t  was_sc  = gl.is_enabled(0x0C11u);
+                int32_t  old_sc[4] = {0, 0, 640, 480};
+                int32_t  vp[4]     = {0, 0, 640, 480};
+                uint32_t old_cl[4] = {0u, 0u, 0u, 0u};
+                uint8_t  old_mk[4] = {1u, 1u, 1u, 1u};
+                gl.get_iv(0x0C10u, old_sc);
+                gl.get_iv(0x0BA2u, vp);
+                gl.get_fv(0x0C22u, old_cl);
+                gl.get_bv(0x0C23u, old_mk);
+
+                uint32_t w = (vp[2] >= 320 && vp[2] <= 1280) ? (uint32_t)vp[2] : 640u;
+                uint32_t h = (vp[3] >= 240 && vp[3] <= 1024) ? (uint32_t)vp[3] : 480u;
+                ST->osd_w = (uint16_t)w;
+                ST->osd_h = (uint16_t)h;
+
+                gl.color_mask(1u, 1u, 1u, 1u);
+                gl.enable(0x0C11u);
+
+                if (need_pill_draw) {
+                    gles_draw_pill(&gl, w, h, ST->toast_text, ST->toast_accent, 0);
+                    ST->gl_pill_drawn = 1u;
+                } else if (need_pill_clr) {
+                    gles_draw_pill(&gl, w, h, 0, 0u, 1);
+                    ST->gl_pill_drawn = 0u;
+                }
+                if (need_badge_draw) {
+                    gles_draw_badge(&gl, w, h, ST->err_tag, 0);
+                    ST->gl_badge_drawn = 1u;
+                } else if (need_badge_clr) {
+                    gles_draw_badge(&gl, w, h, 0, 1);
+                    ST->gl_badge_drawn = 0u;
+                }
+
+                /* Restore caller's exact GLES2 state! */
+                gl.scissor(old_sc[0], old_sc[1], old_sc[2], old_sc[3]);
+                gl.clear_color(old_cl[0], old_cl[1], old_cl[2], old_cl[3]);
+                gl.color_mask(old_mk[0], old_mk[1], old_mk[2], old_mk[3]);
+                if (!was_sc) gl.disable(0x0C11u);
+                ST->gl_draws++;
+            }
+        }
+    }
+    return gyro5_orig_egl_swap(a0, a1, a2, a3);
 }
 
 static void fmt_toast_num(char out[32], const char *prefix, uint32_t val, const char *suffix) {
@@ -812,7 +1002,9 @@ static void write_status(const char *state, const char *last_file, uint32_t driv
     f_str(&f, "OVERFLOWS="); f_u32(&f, ST->last_overflows); f_ch(&f, '\n');
     f_str(&f, "LAST_ERR=0x"); f_hex8(&f, (uint32_t)ST->last_err); f_ch(&f, '\n');
     f_str(&f, "TOAST="); f_u32(&f, ST->toast_code);
-    f_str(&f, " RHOOK_HITS="); f_u32(&f, ST->render_hook_hits); f_ch(&f, '\n');
+    f_str(&f, " RHOOK_HITS="); f_u32(&f, ST->render_hook_hits);
+    f_str(&f, " GLES="); f_u32(&f, ST->gles_state);
+    f_str(&f, " GL_DRAWS="); f_u32(&f, ST->gl_draws); f_ch(&f, '\n');
     f_str(&f, "OSD_A=0x"); f_hex8(&f, ST->osd_a); f_str(&f, " OSD_B=0x"); f_hex8(&f, ST->osd_b);
     f_str(&f, " OSD_WH="); f_u32(&f, ST->osd_w); f_ch(&f, 'x'); f_u32(&f, ST->osd_h); f_ch(&f, '\n');
     int fd = sc3(SYS_open, (int)STATUS_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1612,33 +1804,33 @@ __attribute__((visibility("default"))) void gyro5_off(int reason) {
 }
 '''
 
-TRAMPOLINE_S = r'''/* Relocated prologue trampoline for dmpNative VDF OSD commit (libObj.so + 0x0070b08a).
- * Original 12 bytes at 0x0070b08a..0x0070b095 (zero PC-relative instructions!):
- *   2d e9 f0 47 : push.w {r4, r5, r6, r7, r8, sb, sl, lr}  (4 B)
- *   00 f1 08 08 : add.w  r8, r0, #8                        (4 B)
- *   00 af       : add    r7, sp, #0                        (2 B)
- *   04 46       : mov    r4, r0                            (2 B)
- * core.bin (TGT1 word_patches) patches gyro5_vdf_resume_addr = maps_lib_base("libObj.so") + 0x0070b097
- * BEFORE installing the 12-byte hook at libObj.so + 0x0070b08a.
+TRAMPOLINE_S = r'''/* Relocated prologue trampoline for DMP eglSwapBuffers (libObj.so + 0x007875c0).
+ * Original 12 bytes at 0x007875c0..0x007875cb (zero PC-relative instructions!):
+ *   2d e9 f0 4f : push.w {r4, r5, r6, r7, r8, sb, sl, fp, lr}  (4 B)
+ *   97 b0       : sub    sp, #0x5c                              (2 B)
+ *   06 af       : add    r7, sp, #0x18                          (2 B)
+ *   4f f0 ff 34 : mov.w  r4, #-1                                (4 B)
+ * core.bin (TGT1 word_patches) patches gyro5_egl_resume_addr = maps_lib_base("libObj.so") + 0x007875cd
+ * BEFORE installing the 12-byte hook at libObj.so + 0x007875c0.
  */
 .syntax unified
 .thumb
 .section .text
 
 .balign 4
-.global gyro5_orig_vdf_send
-.hidden gyro5_orig_vdf_send
+.global gyro5_orig_egl_swap
+.hidden gyro5_orig_egl_swap
 .thumb_func
-gyro5_orig_vdf_send:
-    push.w {r4, r5, r6, r7, r8, sb, sl, lr}
-    add.w  r8, r0, #8
-    add    r7, sp, #0
-    mov    r4, r0
+gyro5_orig_egl_swap:
+    push.w {r4, r5, r6, r7, r8, sb, sl, fp, lr}
+    sub    sp, #0x5c
+    add    r7, sp, #0x18
+    mov.w  r4, #-1
     ldr.w  pc, [pc, #0]
-.global gyro5_vdf_resume_addr
-.hidden gyro5_vdf_resume_addr
-gyro5_vdf_resume_addr:
-    .word  0x0070b097
+.global gyro5_egl_resume_addr
+.hidden gyro5_egl_resume_addr
+gyro5_egl_resume_addr:
+    .word  0x007875cd
 
 .section .note.GNU-stack,"",%progbits
 '''
@@ -1651,16 +1843,16 @@ TARGETS_SPEC = {
             "hooks": [
                 {
                     "lib": "libObj.so",
-                    "offset": "0x0070b08a",
-                    "orig_hex": "2de9f04700f1080800af0446",
-                    "handler_sym": "gyro5_vdf_commit_hook",
+                    "offset": "0x007875c0",
+                    "orig_hex": "2de9f04f97b006af4ff0ff34",
+                    "handler_sym": "gyro5_egl_swap_hook",
                 }
             ],
             "word_patches": [
                 {
-                    "symbol": "gyro5_vdf_resume_addr",
+                    "symbol": "gyro5_egl_resume_addr",
                     "lib": "libObj.so",
-                    "value": "0x0070b097",
+                    "value": "0x007875cd",
                 }
             ],
         }

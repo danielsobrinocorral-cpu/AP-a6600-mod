@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Offline builder for the Sony ILCE-6600 (FW 1.10 / build 38114_05.2021081001)
 Daily-Driver Combo RAM Kit:
-  1. Cine422_a6600_20210810.mod (clean hardware-proven modes + 6K-1080 10b 422 + 100p/120p):
-       - Video Mode : Stock 420 | 4K 10b 420 | 6K-1080 10b
+  1. Cine422_a6600_20210810.mod (100% hardware-proven clean modes only):
+       - Video Mode : Stock 420 | 4K 8b 420 | 4K 10b 420 | 6K-1080 10b
        - 4K/6K Rate : Stock 100M | 150 Mbps | 200 Mbps | 240 Mbps
-       - 100p Mode  : Stock 100M | 10b 422 100M | 10b 422 150M | 420 150M
+       - 100p Rate  : Stock 100M | 150 Mbps (clean 8b 4:2:0, in-camera playable)
        - GOP        : Short no-B | Short | Stock (default)
        - Debayer    : Soft 50% | Stock (default)
-     (Broken 4K 4:2:2 Z90 and 4K 4:2:2 All-Intra modes removed!)
-  2. GyroLogV5_a6600_20210810.mod (live-verified unlimited streaming /GYROLOG/ logger + OSD)
+     (All hardware-blocked 4K/100p 4:2:2 modes removed!)
+  2. GyroLogV5_a6600_20210810.mod (streaming /GYROLOG/ logger + pre-eglSwapBuffers GLES2 OSD)
 
 All 38114_05.2021081001 addresses are 100% live-verified via read-only camera scans
 (a6600_live_avcam_scan.txt + c6k_probe_run1/report.txt):
@@ -88,7 +88,7 @@ PINNED_LOADER_INPUTS = {
     ),
     "GyroLogV5_a6600_20210810.mod": (
         PORT / "build" / "gyrolog_v5" / "GyroLogV5_a6600_20210810.mod",
-        "14adcb38fe9b686662bf749913d06758a73e6ee71c61a35866e97015dbc93a3c",
+        "785d347a4032e5f14e3eaaad8287bdfb3f228165fb060a9f18117fa5d7478f67",
         0o600,
     ),
 }
@@ -187,10 +187,11 @@ CINE422_A6600_C = r'''/* Cine422 (SMOD v2 + SMNU submenu) -- ILCE-6600 FW 1.10 (
  * Clean hardware-verified RAM-only cinema video mod for ILCE-6600 (38114_05.2021081001):
  *   cfg[0] Video Mode :
  *        0 = Stock 420      (default: Sony stock 8-bit 4:2:0)
- *        1 = 4K 10b 420     (High 10 L5.1 10-bit 4:2:0, PredMode=1, EbcMode=(4,6), <= 240M + HD 10b 422 @ 100M)
- *        2 = 6K-1080 10b    (6K-oversampled -> 1080p 10-bit 4:2:2, APL0 bypass -> 0x2d9, <= 240M + HD 10b 422 @ 100M)
+ *        1 = 4K 8b 420      (6K-oversampled 4K 8-bit 4:2:0 @ 100M..240M, 100% playable in-camera)
+ *        2 = 4K 10b 420     (High 10 L5.1 10-bit 4:2:0, PredMode=1, EbcMode=(4,6), <= 240M + HD 10b 422 @ 100M)
+ *        3 = 6K-1080 10b    (6K-oversampled -> 1080p 10-bit 4:2:2, APL0 bypass -> 0x2d9, <= 240M + HD 10b 422 @ 100M)
  *   cfg[1] 4K/6K Rate : 0 = Stock 100M | 1 = 150 Mbps | 2 = 200 Mbps | 3 = 240 Mbps (rows 0, 1, 4)
- *   cfg[2] 100p Mode  : 0 = Stock 100M | 1 = 10b 422 100M | 2 = 10b 422 150M | 3 = 420 150M (rows 6, 7)
+ *   cfg[2] 100p Rate  : 0 = Stock 100M | 1 = 150 Mbps (clean 8-bit 4:2:0 boost on rows 6, 7; in-camera playable)
  *   cfg[3] GOP        : 0 = Short no-B (IPPP, M=1) | 1 = Short (6/12/15f) | 2 = Stock (default)
  *   cfg[4] Debayer    : 0 = Soft 50% (halves /usr/sabin/dcv_psf_table_movie*.bin via bind-mount) | 1 = Stock (default)
  *
@@ -377,7 +378,6 @@ static const uint8_t CH_STK[6]          = {0x00u, 0x01u, 0x01u, 0x03u, 0x05u, 0x
 static const uint8_t CH_4K_10B_420[6]   = {0x01u, 0x01u, 0x01u, 0x01u, 0x04u, 0x06u};
 static const uint8_t CH_422_10B[6]      = {0x01u, 0x02u, 0x01u, 0x03u, 0x04u, 0x06u};
 static const uint8_t CH_100P_STK[6]     = {0x00u, 0x01u, 0x01u, 0x02u, 0x01u, 0x07u};
-static const uint8_t CH_100P_422_10B[6] = {0x01u, 0x02u, 0x01u, 0x02u, 0x04u, 0x06u};
 
 static const uint8_t  K4_ROWS[3]         = {0u, 1u, 4u};
 static const uint32_t K4_ALL_MN_STK[6]   = {0x000F0003u, 0x000C0003u, 0x000F0003u, 0x000C0003u, 0x000C0003u, 0x000C0003u};
@@ -484,12 +484,12 @@ static int preflight_video(long fd) {
         }
         if (!ok_t) return -1;
     }
-    /* 3. 120p/100p 100M rows 6..7 + create_ch */
+    /* 3. 120p/100p 100M rows 6..7 (stock 8-bit 4:2:0 profile + 100M/150M bitrate) */
     for (uint32_t k = 0; k < 2u; k++) {
         uint32_t rpa = CINE_ROW_BASE_PA + (6u + k) * CINE_ROW_STRIDE;
         uint32_t cpa = CINE_CH_100P_BASE_PA + k * CINE_CH_STRIDE;
-        if (!preflight_bytes(fd, rpa + OFF_PROF6, PROF_100P_STK, PROF_422_10B, 6u)) return -1;
-        if (!preflight_bytes(fd, cpa, CH_100P_STK, CH_100P_422_10B, 6u)) return -1;
+        if (!preflight_bytes(fd, rpa + OFF_PROF6, PROF_100P_STK, PROF_100P_STK, 6u)) return -1;
+        if (!preflight_bytes(fd, cpa, CH_100P_STK, CH_100P_STK, 6u)) return -1;
         uint32_t tv = 0, pv = 0, cv = 0;
         if (read_u32_pa(fd, rpa + OFF_TGT_V, &tv) || read_u32_pa(fd, rpa + OFF_PEAK_V, &pv) ||
             read_u32_pa(fd, rpa + OFF_CPB_V, &cv)) return -1;
@@ -525,17 +525,17 @@ static int preflight_video(long fd) {
 }
 
 static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t p100, uint8_t gop) {
-    int want_hd_10b = (on && (mode == 1u || mode == 2u));
-    int want_6k1080 = (on && mode == 2u);
-    int k4_no_b     = (on && mode == 1u);
-    uint8_t use_tier = (on && (mode == 1u || mode == 2u)) ? (tier < 4u ? tier : 0u) : 0u;
+    int want_hd_10b = (on && (mode == 2u || mode == 3u));
+    int want_6k1080 = (on && mode == 3u);
+    int k4_no_b     = (on && mode == 2u);
+    uint8_t use_tier = (on && (mode == 1u || mode == 2u || mode == 3u)) ? (tier < 4u ? tier : 0u) : 0u;
     uint8_t use_gop  = on ? (gop < 3u ? gop : 2u) : 2u;
-    const uint8_t *prof_4k = (!on || mode == 0u || mode >= 3u) ? PROF_4K_STK
-                           : (mode == 1u)                      ? PROF_4K_10B_420
-                                                               : PROF_422_10B;
-    const uint8_t *ch_4k   = (!on || mode == 0u || mode >= 3u) ? CH_STK
-                           : (mode == 1u)                      ? CH_4K_10B_420
-                                                               : CH_422_10B;
+    const uint8_t *prof_4k = (!on || mode == 0u || mode == 1u || mode >= 4u) ? PROF_4K_STK
+                           : (mode == 2u)                                    ? PROF_4K_10B_420
+                                                                             : PROF_422_10B;
+    const uint8_t *ch_4k   = (!on || mode == 0u || mode == 1u || mode >= 4u) ? CH_STK
+                           : (mode == 2u)                                    ? CH_4K_10B_420
+                                                                             : CH_422_10B;
 
     /* 1. 6K-1080 APL0 bypass + SSYC + IMOLA (all 9 sites preflighted together) */
     int is_6k1080_active = !preflight_bytes(fd, HD1080_SITES[HD_SITE_IND].pa, HD1080_SITES[HD_SITE_IND].stock,
@@ -569,15 +569,10 @@ static int apply_video(long fd, int on, uint8_t mode, uint8_t tier, uint8_t p100
         if (write_u32_pa(fd, rpa + OFF_CPB_V, K4_TIERS[use_tier][2]) < 0) return -1;
     }
 
-    /* 3. 120p/100p 100M rows 6..7 (independent menu option) */
-    uint8_t use_p100 = (on && p100 < 4u) ? p100 : 0u;
-    int p100_422 = (use_p100 == 1u || use_p100 == 2u);
-    uint8_t p100_tier = (use_p100 == 2u || use_p100 == 3u) ? 1u : 0u;
+    /* 3. 120p/100p 100M rows 6..7 (clean 8-bit 4:2:0 bitrate boost only: Stock 100M | 150 Mbps) */
+    uint8_t p100_tier = (on && p100 == 1u) ? 1u : 0u;
     for (uint32_t k = 0; k < 2u; k++) {
         uint32_t rpa = CINE_ROW_BASE_PA + (6u + k) * CINE_ROW_STRIDE;
-        uint32_t cpa = CINE_CH_100P_BASE_PA + k * CINE_CH_STRIDE;
-        if (write_bytes_pa(fd, rpa + OFF_PROF6, p100_422 ? PROF_422_10B : PROF_100P_STK, 6u) < 0) return -1;
-        if (write_bytes_pa(fd, cpa, p100_422 ? CH_100P_422_10B : CH_100P_STK, 6u) < 0) return -1;
         if (write_u32_pa(fd, rpa + OFF_TGT_V, K4_TIERS[p100_tier][0]) < 0) return -1;
         if (write_u32_pa(fd, rpa + OFF_PEAK_V, K4_TIERS[p100_tier][1]) < 0) return -1;
         if (write_u32_pa(fd, rpa + OFF_CPB_V, K4_TIERS[p100_tier][2]) < 0) return -1;
@@ -756,9 +751,9 @@ static void cine_run(int on, int reason) {
         ST->dcv_mask = 0u;
     }
 
-    uint8_t mode = ST->cfg[0] < 3u ? ST->cfg[0] : 0u;
+    uint8_t mode = ST->cfg[0] < 4u ? ST->cfg[0] : 0u;
     uint8_t tier = ST->cfg[1] < 4u ? ST->cfg[1] : 0u;
-    uint8_t p100 = ST->cfg[2] < 4u ? ST->cfg[2] : 0u;
+    uint8_t p100 = ST->cfg[2] < 2u ? ST->cfg[2] : 0u;
     uint8_t gop  = ST->cfg[3] < 3u ? ST->cfg[3] : 2u;
     uint8_t dcv  = ST->cfg[4] < 2u ? ST->cfg[4] : 1u;
 
@@ -863,9 +858,9 @@ def main() -> None:
             "--bss", "128",
             "--submenu-bss-off", "4",
             "--submenu-cfg", "cine_cfg",
-            "--submenu-item", "Video Mode:0:Stock 420|4K 10b 420|6K-1080 10b",
+            "--submenu-item", "Video Mode:0:Stock 420|4K 8b 420|4K 10b 420|6K-1080 10b",
             "--submenu-item", "4K/6K Rate:0:Stock 100M|150 Mbps|200 Mbps|240 Mbps",
-            "--submenu-item", "100p Mode:0:Stock 100M|10b 422 100M|10b 422 150M|420 150M",
+            "--submenu-item", "100p Rate:0:Stock 100M|150 Mbps",
             "--submenu-item", "GOP:2:Short no-B|Short|Stock",
             "--submenu-item", "Debayer:1:Soft 50%|Stock",
             "--out", str(cine_mod),
@@ -981,7 +976,7 @@ def main() -> None:
     manifest = {
         "target": "ILCE-6600",
         "fw_build": "38114_05.2021081001",
-        "kit": "daily_combo_20210810 (Cine422 6K-1080 + 100p + GyroLogV5)",
+        "kit": "daily_combo_20210810 (Cine422 clean + GyroLogV5 pre-eglSwapBuffers GLES2)",
         "avcam_constants": {
             "ORIL_DATA_VA": hex(ORIL_DATA_VA),
             "ORIL_DATA_SZ": hex(ORIL_DATA_SZ),

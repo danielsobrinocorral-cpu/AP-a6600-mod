@@ -86,3 +86,18 @@ Captured 100% read-only inside `im.elf` (`PID 149`) across USB / Menu / Live Vie
     3. `dmpNative::WindowImpl` (`+0x0071307c` -> `+0x0070c2d8`) builds 32-byte display commit entries (`+0x00/+0x02` vis_w/h, `+0x1c` `BitmapImpl*`) and calls **`libObj.so + 0x0070b08a(vdf_if, entries, count)`**, which tail-calls `0x0070f5dc` (`OSDPin::send` to `av-cam`/VDF).
   - Verified `grm::bmp::BitmapImpl` layout in a6600 `libObj.so` (`vtable 0x01355308`, getters `0x6792b8..0x67932e`): `info = *(bmp + 0x04)`, `va = *(bmp + 0x08)`, `vis_w = *(u16*)(info + 0x10)`, `vis_h = *(u16*)(info + 0x12)`, `alloc_w = *(u16*)(info + 0x18)`, `fmt = *(u32*)(info + 0x1c)` (`1` = RGBA4444).
   - Hooking **`libObj.so + 0x0070b08a`** (`orig_hex = 2de9f04700f1080800af0446`, 12 bytes, zero PC-relative instructions, `TGT1` `word_patches` resume `0x0070b097`) runs **AFTER** GPU PPF copy finishes and **BEFORE** `0x0070f5dc` sends the frame to VDF/LCD, reading exact `entries[i].bmp->va` (zero per-frame `/proc/self/maps` parsing!) and flushing CPU D-cache via ARM `cacheflush` (`0x000f0002`, matching AlphaPrism `arrivederci_live.c`).
+- **Zero-Flicker Pre-`eglSwapBuffers` GPU GLES2 Hook (`libObj.so + 0x007875c0`, `GyroLogV5` upgraded):**
+  - Why post-GPU VDF still showed a faint Live View pulse: Live View ESRAM (`0xfe33a000`) is **single-buffered** and continuously scanned out by LCD/EVF while Sony's PPF DMA (`0x7844d0`) overwrites it before CPU compositing runs at `0x0070b08a`.
+  - Exact verified call chain in `libObj.so`: **`0x007875c0`** (`eglSwapBuffers` internal, 4 register args `r0..r3`, zero stack args) -> `0x7844d0` (GPU P3D flush + PPF DMA copy to ESRAM `0xfe33a000` / Menu `0x23a80000`) -> `0x786ac0` -> `0x71307c` -> `0x70c2d8` -> `0x70b08a` (VDF send).
+  - Hooking **`libObj.so + 0x007875c0`** (`orig_hex = 2de9f04f97b006af4ff0ff34`, 12 bytes, zero PC-relative instructions, `TGT1` `word_patches` resume `0x007875cd`) renders the pill/badge directly into the GPU backbuffer BEFORE `0x7844d0` flushes P3D + PPF DMA into ESRAM — one single atomic hardware transfer!
+  - All 10 statically linked OpenGL ES 2.0 functions in `libObj.so` (softfp ABI, bottom-left `y_gl = fb_h - y - h` verified at `0x79942e`, all 10 verified fail-closed against exact 8-byte prologues at runtime):
+    - `glEnable` `+0x0076a490` (`2de9f04700af0546`)
+    - `glDisable` `+0x0076a700` (`2de9f04700af0546`)
+    - `glIsEnabled` `+0x00767e80` (`2de9f04700af0546`)
+    - `glScissor` `+0x00767470` (`2de9f04f85b002af`, writes `[ctx+0x60c..0x618]`)
+    - `glClearColor` `+0x0076b960` (`2de9f04f85b002af`, 4 softfp IEEE-754 float words in `r0..r3`, writes `[ctx+0x6a8..0x6b4]`)
+    - `glClear` `+0x0076ba00` (`2de9f04700af0546`, validates `0x4000` -> `b.w #0x773700`)
+    - `glColorMask` `+0x0076b7a0` (`2de9f04f85b002af`, writes `[ctx+0x698..0x69b]`)
+    - `glGetIntegerv` `+0x00768dd0` (`2de9f04700af0e46`)
+    - `glGetFloatv` `+0x007690d0` (`2de9f04700af0e46`)
+    - `glGetBooleanv` `+0x007693e0` (`2de9f04700af0e46`)
