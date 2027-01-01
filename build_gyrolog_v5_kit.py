@@ -204,6 +204,7 @@ GYRO5_C = r'''/* GyroLog v5 (SMOD v2) — Unlimited Streaming On-Card /GYROLOG/ 
 #define SYS_mmap2                 192
 #define SYS_sched_setaffinity     241
 #define SYS_clock_gettime         263
+#define SYS_cacheflush            0x000f0002
 
 #define O_RDONLY                  00000000
 #define O_WRONLY                  00000001
@@ -279,7 +280,8 @@ typedef struct {
     uint32_t pad[20];            /* +176..255 */
 } gyro5_state_t;
 
-extern uint32_t gyro5_g_gfx_ctx_slot __attribute__((visibility("hidden")));
+extern uint32_t gyro5_orig_vdf_send(void *vdf_if, void *entries, uint32_t count)
+    __attribute__((visibility("hidden")));
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define ST ((gyro5_state_t *)__smod_bss)
@@ -454,8 +456,18 @@ static const uint8_t *osd_glyph5x7(char c) {
     return g_sp;
 }
 
-static void osd_draw_pill_to(uint32_t fb_va, const char *text, uint16_t accent, int clear) {
-    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
+static void osd_flush_range(uint32_t addr, uint32_t len) {
+    if (!addr || !len) return;
+    __asm__ volatile("dsb" ::: "memory");
+    (void)sc3(SYS_cacheflush, (int)addr, (int)(addr + len), 0);
+}
+
+static int is_user_ptr(uint32_t p) {
+    return (p >= 0x01000000u && p < 0xbf000000u && (p & 3u) == 0u);
+}
+
+static void osd_draw_pill_to(uint32_t fb_va, uint32_t w, uint32_t h, uint32_t stride,
+                             const char *text, uint16_t accent, int clear) {
     if (!fb_va || w < 320u || h < 240u || stride < w) return;
     uint32_t bw = (w >= 420u) ? 380u : (w - 32u);
     uint32_t bh = 30u;
@@ -477,32 +489,33 @@ static void osd_draw_pill_to(uint32_t fb_va, const char *text, uint16_t accent, 
             }
         }
     }
-    if (clear || !text) return;
-
-    uint32_t len = 0;
-    while (text[len] && len < 28u) len++;
-    uint32_t tw = len * 12u;
-    uint32_t sx = bx + 12u + ((bw > tw + 16u) ? ((bw - 16u - tw) >> 1) : 0u);
-    uint32_t sy = by + 8u;
-    for (uint32_t i = 0; i < len && sx + 10u < bx + bw - 4u; i++, sx += 12u) {
-        const uint8_t *g = osd_glyph5x7(text[i]);
-        for (uint32_t cx = 0; cx < 5u; cx++) {
-            uint8_t bits = g[cx];
-            for (uint32_t ry = 0; ry < 7u; ry++) {
-                if (!((bits >> ry) & 1u)) continue;
-                uint32_t px = sx + (cx << 1);
-                uint32_t py = sy + (ry << 1);
-                fb[py * stride + px] = OSD_COL_WHITE;
-                fb[py * stride + px + 1u] = OSD_COL_WHITE;
-                fb[(py + 1u) * stride + px] = OSD_COL_WHITE;
-                fb[(py + 1u) * stride + px + 1u] = OSD_COL_WHITE;
+    if (!clear && text) {
+        uint32_t len = 0;
+        while (text[len] && len < 28u) len++;
+        uint32_t tw = len * 12u;
+        uint32_t sx = bx + 12u + ((bw > tw + 16u) ? ((bw - 16u - tw) >> 1) : 0u);
+        uint32_t sy = by + 8u;
+        for (uint32_t i = 0; i < len && sx + 10u < bx + bw - 4u; i++, sx += 12u) {
+            const uint8_t *g = osd_glyph5x7(text[i]);
+            for (uint32_t cx = 0; cx < 5u; cx++) {
+                uint8_t bits = g[cx];
+                for (uint32_t ry = 0; ry < 7u; ry++) {
+                    if (!((bits >> ry) & 1u)) continue;
+                    uint32_t px = sx + (cx << 1);
+                    uint32_t py = sy + (ry << 1);
+                    fb[py * stride + px] = OSD_COL_WHITE;
+                    fb[py * stride + px + 1u] = OSD_COL_WHITE;
+                    fb[(py + 1u) * stride + px] = OSD_COL_WHITE;
+                    fb[(py + 1u) * stride + px + 1u] = OSD_COL_WHITE;
+                }
             }
         }
     }
+    osd_flush_range(fb_va + by * stride * 2u, bh * stride * 2u);
 }
 
-static void osd_draw_err_badge_to(uint32_t fb_va, const char *tag, int clear) {
-    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
+static void osd_draw_err_badge_to(uint32_t fb_va, uint32_t w, uint32_t h, uint32_t stride,
+                                  const char *tag, int clear) {
     if (!fb_va || w < 320u || h < 240u || stride < w) return;
     /* Small persistent red warning badge in top-right corner (112x22 px, clear of framing) */
     uint32_t bw = 112u, bh = 22u;
@@ -520,27 +533,29 @@ static void osd_draw_err_badge_to(uint32_t fb_va, const char *tag, int clear) {
             }
         }
     }
-    if (clear || !tag) return;
-    uint32_t len = 0;
-    while (tag[len] && len < 10u) len++;
-    uint32_t tw = len * 10u;
-    uint32_t sx = bx + ((bw > tw) ? ((bw - tw) >> 1) : 3u);
-    uint32_t sy = by + 4u;
-    for (uint32_t i = 0; i < len && sx + 8u < bx + bw - 2u; i++, sx += 10u) {
-        const uint8_t *g = osd_glyph5x7(tag[i]);
-        for (uint32_t cx = 0; cx < 5u; cx++) {
-            uint8_t bits = g[cx];
-            for (uint32_t ry = 0; ry < 7u; ry++) {
-                if (!((bits >> ry) & 1u)) continue;
-                uint32_t px = sx + (cx << 1);
-                uint32_t py = sy + (ry << 1);
-                fb[py * stride + px] = OSD_COL_WHITE;
-                fb[(py + 1u) * stride + px] = OSD_COL_WHITE;
-                fb[py * stride + px + 1u] = OSD_COL_WHITE;
-                fb[(py + 1u) * stride + px + 1u] = OSD_COL_WHITE;
+    if (!clear && tag) {
+        uint32_t len = 0;
+        while (tag[len] && len < 10u) len++;
+        uint32_t tw = len * 10u;
+        uint32_t sx = bx + ((bw > tw) ? ((bw - tw) >> 1) : 3u);
+        uint32_t sy = by + 4u;
+        for (uint32_t i = 0; i < len && sx + 8u < bx + bw - 2u; i++, sx += 10u) {
+            const uint8_t *g = osd_glyph5x7(tag[i]);
+            for (uint32_t cx = 0; cx < 5u; cx++) {
+                uint8_t bits = g[cx];
+                for (uint32_t ry = 0; ry < 7u; ry++) {
+                    if (!((bits >> ry) & 1u)) continue;
+                    uint32_t px = sx + (cx << 1);
+                    uint32_t py = sy + (ry << 1);
+                    fb[py * stride + px] = OSD_COL_WHITE;
+                    fb[(py + 1u) * stride + px] = OSD_COL_WHITE;
+                    fb[py * stride + px + 1u] = OSD_COL_WHITE;
+                    fb[(py + 1u) * stride + px + 1u] = OSD_COL_WHITE;
+                }
             }
         }
     }
+    osd_flush_range(fb_va + by * stride * 2u, bh * stride * 2u);
 }
 
 /* ---- Re-verify live OSD mapping from /proc/self/maps right before EVERY draw!
@@ -618,11 +633,10 @@ static void osd_render_err_badge(const osd_toast_t *t, int clear) {
     (void)t;
     osd_refresh_live_surfaces();
     if (!ST->osd_a) return;
-    osd_draw_err_badge_to(ST->osd_a, ST->err_tag, clear);
+    osd_draw_err_badge_to(ST->osd_a, ST->osd_w, ST->osd_h, ST->osd_stride_px, ST->err_tag, clear);
     if (ST->osd_b && ST->osd_b != ST->osd_a) {
-        osd_draw_err_badge_to(ST->osd_b, ST->err_tag, clear);
+        osd_draw_err_badge_to(ST->osd_b, ST->osd_w, ST->osd_h, ST->osd_stride_px, ST->err_tag, clear);
     }
-    __asm__ volatile("dsb" ::: "memory");
 }
 
 static void osd_set_err_badge(osd_toast_t *t, const char *tag) {
@@ -650,11 +664,10 @@ static void osd_render_toast(const osd_toast_t *t, int clear) {
         if (clear) ST->toast_active = 0u;
         return;
     }
-    osd_draw_pill_to(ST->osd_a, ST->toast_text, ST->toast_accent, clear);
+    osd_draw_pill_to(ST->osd_a, ST->osd_w, ST->osd_h, ST->osd_stride_px, ST->toast_text, ST->toast_accent, clear);
     if (ST->osd_b && ST->osd_b != ST->osd_a) {
-        osd_draw_pill_to(ST->osd_b, ST->toast_text, ST->toast_accent, clear);
+        osd_draw_pill_to(ST->osd_b, ST->osd_w, ST->osd_h, ST->osd_stride_px, ST->toast_text, ST->toast_accent, clear);
     }
-    __asm__ volatile("dsb" ::: "memory");
     if (clear) ST->toast_active = 0u;
 }
 
@@ -671,12 +684,12 @@ static void osd_show_toast(osd_toast_t *t, uint32_t code, uint32_t arg, const ch
     ST->toast_until_us = dur_us ? (now + (uint64_t)dur_us) : 0ULL;
     __asm__ volatile("dmb" ::: "memory");
     ST->toast_active = 1u;
-    /* Immediate initial paint so toast appears even if Sony's HUD is completely static;
-     * subsequent repaints happen synchronously inside gyro5_render_hook (zero flicker!). */
+    /* Immediate initial paint so toast appears even if Sony's HUD is static (e.g. Menu);
+     * every subsequent Live View / Menu frame is composited atomically inside gyro5_vdf_commit_hook. */
     osd_render_toast(0, 0);
 }
 
-/* Worker expiry check only (NEVER races Sony's renderer with polling repaints!) */
+/* Worker expiry check for static screens (never races Sony's renderer with polling repaints!) */
 static void osd_tick_toast(osd_toast_t *t) {
     (void)t;
     if (!ST->toast_active || ST->toast_until_us == 0ULL) return;
@@ -686,60 +699,55 @@ static void osd_tick_toast(osd_toast_t *t) {
     }
 }
 
-/* ---- Synchronous PRE-SWAP Hook on GraphicsSystem post-render (libObj.so + 0x63ebe0) ----
- * Executes at 0x5f39ec — literally ONE instruction BEFORE 0x5f39f0 (bl 0x63e9a8 swapBuffers)!
- * 1. Replays exact original 0x63ebe0 logic: calls *(ctx + 0x5c) callback if non-NULL.
- * 2. Paints active toast pill / persistent corner error badge onto the freshly rendered
- *    buffer BEFORE swapBuffers atomically presents the frame to the LCD/EVF!
- * Zero polling race, zero post-swap flicker, zero CPU overhead when idle! */
+/* ---- Synchronous POST-GPU / PRE-DISPLAY VDF Commit Hook (libObj.so + 0x0070b08a) ----
+ * Called by dmpNative::WindowImpl (0x70c2d8) AFTER DMP SMAPH-S30 GPU P3D + PPF copy has
+ * 100% finished writing Sony's HUD into entries[i].bmp->va, and IMMEDIATELY BEFORE
+ * 0x70f5dc sends the OSD frame to av-cam/VDF for LCD/EVF presentation!
+ * Zero /proc/self/maps parsing per frame, exact active BitmapImpl VA/geometry, ARM cacheflush! */
 __attribute__((visibility("default")))
-void gyro5_preswap_hook(void) {
-    uint32_t slot_va = gyro5_g_gfx_ctx_slot;
-    if (slot_va >= 0x01000000u) {
-        uint32_t ctx = *(const volatile uint32_t *)(uintptr_t)slot_va;
-        if (ctx >= 0x01000000u) {
-            uint32_t cb = *(const volatile uint32_t *)(uintptr_t)(ctx + 0x5Cu);
-            if (cb >= 0x01000000u) {
-                ((void (*)(void))(uintptr_t)cb)();
+uint32_t gyro5_vdf_commit_hook(void *vdf_if, void *entries, uint32_t count) {
+    if (ST->magic == GYRO5_MAGIC && ST->active) {
+        ST->render_hook_hits++;
+        if (ST->toast_active || ST->err_badge_active) {
+            if (ST->toast_active && ST->toast_until_us != 0ULL && mono_us() >= ST->toast_until_us) {
+                ST->toast_until_us = 0ULL;
+                ST->toast_active = 0u;
+            }
+            if ((ST->toast_active || ST->err_badge_active) && is_user_ptr((uint32_t)(uintptr_t)entries) && count > 0u) {
+                uint32_t n = (count > 2u) ? 2u : count;
+                for (uint32_t i = 0u; i < n; i++) {
+                    uint32_t ent = (uint32_t)(uintptr_t)entries + i * 32u;
+                    uint32_t bmp = rd32_le((const volatile uint8_t *)(uintptr_t)(ent + 0x1Cu));
+                    if (!is_user_ptr(bmp)) continue;
+                    uint32_t info = rd32_le((const volatile uint8_t *)(uintptr_t)(bmp + 0x04u));
+                    uint32_t va   = rd32_le((const volatile uint8_t *)(uintptr_t)(bmp + 0x08u));
+                    if (!is_user_ptr(info) || !is_user_ptr(va)) continue;
+                    uint32_t fmt     = rd32_le((const volatile uint8_t *)(uintptr_t)(info + 0x1Cu));
+                    uint32_t vis_w   = rd16_le((const volatile uint8_t *)(uintptr_t)(info + 0x10u));
+                    uint32_t vis_h   = rd16_le((const volatile uint8_t *)(uintptr_t)(info + 0x12u));
+                    uint32_t alloc_w = rd16_le((const volatile uint8_t *)(uintptr_t)(info + 0x18u));
+                    if (fmt != 1u || vis_w < 320u || vis_w > 1280u || vis_h < 240u || vis_h > 1024u) continue;
+                    if (alloc_w < vis_w || alloc_w > 2048u) continue;
+
+                    if (i == 0u) {
+                        ST->osd_a = va;
+                        ST->osd_w = (uint16_t)vis_w;
+                        ST->osd_h = (uint16_t)vis_h;
+                        ST->osd_stride_px = (uint16_t)alloc_w;
+                    } else {
+                        ST->osd_b = va;
+                    }
+                    if (ST->toast_active) {
+                        osd_draw_pill_to(va, vis_w, vis_h, alloc_w, ST->toast_text, ST->toast_accent, 0);
+                    }
+                    if (ST->err_badge_active) {
+                        osd_draw_err_badge_to(va, vis_w, vis_h, alloc_w, ST->err_tag, 0);
+                    }
+                }
             }
         }
     }
-
-    if (ST->magic != GYRO5_MAGIC || !ST->active) return;
-    ST->render_hook_hits++;
-    if (!ST->toast_active && !ST->err_badge_active) return;
-
-    uint64_t now = mono_us();
-    osd_refresh_live_surfaces();
-    if (!ST->osd_a) {
-        if (ST->toast_active && ST->toast_until_us != 0ULL && now >= ST->toast_until_us) {
-            ST->toast_until_us = 0ULL;
-            ST->toast_active = 0u;
-        }
-        return;
-    }
-
-    if (ST->toast_active) {
-        if (ST->toast_until_us != 0ULL && now >= ST->toast_until_us) {
-            ST->toast_until_us = 0ULL;
-            ST->toast_active = 0u;
-            osd_draw_pill_to(ST->osd_a, 0, 0u, 1);
-            if (ST->osd_b && ST->osd_b != ST->osd_a) osd_draw_pill_to(ST->osd_b, 0, 0u, 1);
-        } else {
-            osd_draw_pill_to(ST->osd_a, ST->toast_text, ST->toast_accent, 0);
-            if (ST->osd_b && ST->osd_b != ST->osd_a) {
-                osd_draw_pill_to(ST->osd_b, ST->toast_text, ST->toast_accent, 0);
-            }
-        }
-    }
-
-    if (ST->err_badge_active) {
-        osd_draw_err_badge_to(ST->osd_a, ST->err_tag, 0);
-        if (ST->osd_b && ST->osd_b != ST->osd_a) {
-            osd_draw_err_badge_to(ST->osd_b, ST->err_tag, 0);
-        }
-    }
-    __asm__ volatile("dsb" ::: "memory");
+    return gyro5_orig_vdf_send(vdf_if, entries, count);
 }
 
 static void fmt_toast_num(char out[32], const char *prefix, uint32_t val, const char *suffix) {
@@ -1604,19 +1612,33 @@ __attribute__((visibility("default"))) void gyro5_off(int reason) {
 }
 '''
 
-TRAMPOLINE_S = r'''/* Relocated literal slot for GraphicsSystem g_gfx_ctx pointer (libObj.so + 0x013f67a4).
- * core.bin (TGT1 word_patches) patches gyro5_g_gfx_ctx_slot = maps_lib_base("libObj.so") + 0x013f67a4
- * BEFORE installing the pre-swapBuffers hook at libObj.so + 0x0063ebe0.
+TRAMPOLINE_S = r'''/* Relocated prologue trampoline for dmpNative VDF OSD commit (libObj.so + 0x0070b08a).
+ * Original 12 bytes at 0x0070b08a..0x0070b095 (zero PC-relative instructions!):
+ *   2d e9 f0 47 : push.w {r4, r5, r6, r7, r8, sb, sl, lr}  (4 B)
+ *   00 f1 08 08 : add.w  r8, r0, #8                        (4 B)
+ *   00 af       : add    r7, sp, #0                        (2 B)
+ *   04 46       : mov    r4, r0                            (2 B)
+ * core.bin (TGT1 word_patches) patches gyro5_vdf_resume_addr = maps_lib_base("libObj.so") + 0x0070b097
+ * BEFORE installing the 12-byte hook at libObj.so + 0x0070b08a.
  */
 .syntax unified
 .thumb
 .section .text
 
 .balign 4
-.global gyro5_g_gfx_ctx_slot
-.hidden gyro5_g_gfx_ctx_slot
-gyro5_g_gfx_ctx_slot:
-    .word 0x013f67a4
+.global gyro5_orig_vdf_send
+.hidden gyro5_orig_vdf_send
+.thumb_func
+gyro5_orig_vdf_send:
+    push.w {r4, r5, r6, r7, r8, sb, sl, lr}
+    add.w  r8, r0, #8
+    add    r7, sp, #0
+    mov    r4, r0
+    ldr.w  pc, [pc, #0]
+.global gyro5_vdf_resume_addr
+.hidden gyro5_vdf_resume_addr
+gyro5_vdf_resume_addr:
+    .word  0x0070b097
 
 .section .note.GNU-stack,"",%progbits
 '''
@@ -1629,16 +1651,16 @@ TARGETS_SPEC = {
             "hooks": [
                 {
                     "lib": "libObj.so",
-                    "offset": "0x0063ebe0",
-                    "orig_hex": "044b80b57b441b6800afdb6d",
-                    "handler_sym": "gyro5_preswap_hook",
+                    "offset": "0x0070b08a",
+                    "orig_hex": "2de9f04700f1080800af0446",
+                    "handler_sym": "gyro5_vdf_commit_hook",
                 }
             ],
             "word_patches": [
                 {
-                    "symbol": "gyro5_g_gfx_ctx_slot",
+                    "symbol": "gyro5_vdf_resume_addr",
                     "lib": "libObj.so",
-                    "value": "0x013f67a4",
+                    "value": "0x0070b097",
                 }
             ],
         }

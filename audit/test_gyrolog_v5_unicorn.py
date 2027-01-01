@@ -40,6 +40,7 @@ from unicorn.arm_const import (
     UC_ARM_REG_R4,
     UC_ARM_REG_R5,
     UC_ARM_REG_R7,
+    UC_ARM_REG_R8,
     UC_ARM_REG_SP,
 )
 
@@ -380,6 +381,8 @@ def run_v5_scenario(
             uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 241:  # sched_setaffinity
             uc.reg_write(UC_ARM_REG_R0, 0)
+        elif nr == 0x000F0002:  # ARM cacheflush
+            uc.reg_write(UC_ARM_REG_R0, 0)
         elif nr == 263:  # clock_gettime
             sec = clock_ns[0] // 1_000_000_000
             nsec = clock_ns[0] % 1_000_000_000
@@ -592,10 +595,11 @@ def main() -> int:
     assert r8["osd_final_nz"] == 0, f"Expected corner badge cleanly erased on MOD OFF, leftover={r8['osd_final_nz']}"
     print(f"[PASS 8/9] Persistent red corner error badge PASS ({r8['osd_mid_badge_nz']} px stayed lit after banner expired, cleanly erased on OFF)")
 
-    # 9. Synchronous PRE-swapBuffers hook (libObj.so + 0x63ebe0) verification!
-    #    Simulates Sony's post-render callback at [g_gfx_ctx + 0x5c] running right BEFORE swapBuffers,
-    #    and proves gyro5_preswap_hook invokes that callback AND paints both toast pill + red badge
-    #    into the active ESRAM buffer BEFORE returning to 0x5f39f0 (bl swapBuffers)!
+    # 9. Synchronous POST-GPU / PRE-DISPLAY VDF Commit Hook (libObj.so + 0x0070b08a) verification!
+    #    Simulates dmpNative::WindowImpl calling 0x0070b08a(vdf_if, entries, count=1) right AFTER
+    #    GPU P3D + PPF copy has finished writing into ESRAM (0xfe33a000) and BEFORE 0x70f5dc presents
+    #    the frame to VDF/LCD. Verifies: BitmapImpl VA/geometry decode, pill+badge composite, ARM
+    #    cacheflush syscalls, relocated 12-byte prologue trampoline -> resume at 0x0070b096, SP balance!
     mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
     with UNI_ELF.open("rb") as f:
         elf = ELFFile(f)
@@ -605,25 +609,34 @@ def main() -> int:
     mu.mem_map(MOD_BASE, (len(code) + 4096 + 0xFFF) & ~0xFFF)
     mu.mem_write(MOD_BASE, code)
     bss_va = MOD_BASE + syms["__smod_bss"]
-    hook_va = MOD_BASE + syms["gyro5_preswap_hook"]
+    hook_va = MOD_BASE + syms["gyro5_vdf_commit_hook"]
 
-    # Apply exact TGT1 word_patch: gyro5_g_gfx_ctx_slot = live libObj_base + 0x013f67a4
+    # Apply exact TGT1 word_patch: gyro5_vdf_resume_addr = live libObj_base + 0x0070b097
     LIBOBJ_BASE = 0x05C12000
-    GFX_SLOT_VA = LIBOBJ_BASE + 0x013F67A4
-    GFX_CTX_VA = 0x08000100
-    GFX_CB_VA = 0x08001000
-    mu.mem_write(MOD_BASE + (syms["gyro5_g_gfx_ctx_slot"] & ~1), struct.pack("<I", GFX_SLOT_VA))
+    RESUME_VA = LIBOBJ_BASE + 0x0070B096
+    mu.mem_write(MOD_BASE + (syms["gyro5_vdf_resume_addr"] & ~1), struct.pack("<I", RESUME_VA | 1))
 
-    mu.mem_map(GFX_SLOT_VA & ~0xFFF, 0x2000)
-    mu.mem_map(0x08000000, 0x2000)
-    mu.mem_write(GFX_SLOT_VA, struct.pack("<I", GFX_CTX_VA))
-    mu.mem_write(GFX_CTX_VA + 0x5C, struct.pack("<I", GFX_CB_VA | 1))
-    # mock post-render callback: bx lr (70 47)
-    mu.mem_write(GFX_CB_VA, bytes.fromhex("7047"))
+    # Map mock libObj resume site at RESUME_VA: verifies r4==vdf_if, r8==vdf_if+8, returns 0 via pop.w {r4-r8,sb,sl,pc}!
+    # Thumb-2: movs r0, #0 (00 20); pop.w {r4, r5, r6, r7, r8, sb, sl, pc} (bd e8 f0 87)
+    mu.mem_map(RESUME_VA & ~0xFFF, 0x2000)
+    mu.mem_write(RESUME_VA, bytes.fromhex("0020bde8f087"))
 
     OSD_ESRAM = 0x50100000
     OSD_SZ = 0x00096000
     mu.mem_map(OSD_ESRAM, OSD_SZ)
+    # Build mock VDF entries[0] + BitmapImpl + info struct (exact a6600 libObj.so offsets!)
+    MOCK_STRUCTS = 0x08000000
+    VDF_IF_VA = MOCK_STRUCTS + 0x0100
+    ENTRIES_VA = MOCK_STRUCTS + 0x0200
+    BMP_VA = MOCK_STRUCTS + 0x0300
+    INFO_VA = MOCK_STRUCTS + 0x0400
+    mu.mem_map(MOCK_STRUCTS, 0x2000)
+    mu.mem_write(ENTRIES_VA + 0x00, struct.pack("<HH", 640, 480))
+    mu.mem_write(ENTRIES_VA + 0x1C, struct.pack("<I", BMP_VA))
+    mu.mem_write(BMP_VA + 0x04, struct.pack("<II", INFO_VA, OSD_ESRAM))
+    mu.mem_write(INFO_VA + 0x10, struct.pack("<HH", 640, 480))       # vis_w, vis_h
+    mu.mem_write(INFO_VA + 0x18, struct.pack("<HHI", 640, 480, 1))   # alloc_w, alloc_h, fmt=1 (RGBA4444)
+
     mu.mem_map(STACK_BASE, STACK_SIZE)
     mu.mem_map(0x0000F000, 0x2000)
     mu.mem_write(RET_SENTINEL, b"\x00\xbf\xfe\xe7")
@@ -638,59 +651,54 @@ def main() -> int:
     mu.mem_write(bss_va + 128, b"GYRO SAVED G0001.R5\x00")
     mu.mem_write(bss_va + 160, b"!LOW SD\x00")
 
-    maps9 = f"{OSD_ESRAM:08x}-{OSD_ESRAM + OSD_SZ:08x} rw-s fe33a000 00:05 456 /dev/mem\n".encode("ascii")
-    fds9: dict[int, int] = {}
-    cb_seen = [0]
+    resume_seen = [0]
+    resume_r4_r8 = [0, 0]
+    cacheflushes = [0]
 
     def hook_code9(uc: Uc, addr: int, sz: int, ud: Any) -> None:
         if addr == RET_SENTINEL:
             uc.emu_stop()
-        elif addr == GFX_CB_VA:
-            # Simulate Sony's GPU flush finishing right before swapBuffers
-            uc.mem_write(OSD_ESRAM, b"\x00" * (640 * 70 * 2))
-            cb_seen[0] += 1
+        elif addr == RESUME_VA:
+            resume_seen[0] += 1
+            resume_r4_r8[0] = uc.reg_read(UC_ARM_REG_R4)
+            resume_r4_r8[1] = uc.reg_read(UC_ARM_REG_R8)
 
     def hook_intr9(uc: Uc, intno: int, ud: Any) -> None:
         nr = uc.reg_read(UC_ARM_REG_R7)
-        r0 = uc.reg_read(UC_ARM_REG_R0)
         r1 = uc.reg_read(UC_ARM_REG_R1)
-        r2 = uc.reg_read(UC_ARM_REG_R2)
-        if nr == 5:
-            fds9[10] = 0
-            uc.reg_write(UC_ARM_REG_R0, 10)
-        elif nr == 3:
-            pos = fds9[r0]
-            ch = maps9[pos : pos + r2]
-            fds9[r0] = pos + len(ch)
-            if ch:
-                uc.mem_write(r1, ch)
-            uc.reg_write(UC_ARM_REG_R0, len(ch))
-        elif nr == 6:
-            uc.reg_write(UC_ARM_REG_R0, 0)
-        elif nr == 263:
+        if nr == 263:
             uc.mem_write(r1, struct.pack("<II", 1, 0))
             uc.reg_write(UC_ARM_REG_R0, 0)
+        elif nr == 0x000F0002:
+            cacheflushes[0] += 1
+            uc.reg_write(UC_ARM_REG_R0, 0)
         else:
-            raise RuntimeError(f"Unexpected syscall in preswap_hook: {nr}")
+            raise RuntimeError(f"Unexpected syscall in vdf_commit_hook: {nr:#x}")
 
     mu.hook_add(UC_HOOK_CODE, hook_code9)
     mu.hook_add(UC_HOOK_INTR, hook_intr9)
     sp_init = STACK_BASE + STACK_SIZE - 0x200
+    mu.reg_write(UC_ARM_REG_R0, VDF_IF_VA)
+    mu.reg_write(UC_ARM_REG_R1, ENTRIES_VA)
+    mu.reg_write(UC_ARM_REG_R2, 1)
     mu.reg_write(UC_ARM_REG_SP, sp_init)
     mu.reg_write(UC_ARM_REG_LR, RET_SENTINEL | 1)
     mu.emu_start(hook_va, RET_SENTINEL, count=2_000_000)
 
     sp_end = mu.reg_read(UC_ARM_REG_SP)
+    ret_r0 = mu.reg_read(UC_ARM_REG_R0)
     rhits = struct.unpack("<I", bytes(mu.mem_read(bss_va + 112, 4)))[0]
     raw9 = bytes(mu.mem_read(OSD_ESRAM, 640 * 70 * 2))
     nz9 = sum(1 for i in range(0, len(raw9), 2) if raw9[i] or raw9[i + 1])
-    assert cb_seen[0] == 1, f"Expected [g_gfx_ctx+0x5c] callback called once, got {cb_seen[0]}"
-    assert sp_end == sp_init, f"Stack imbalance: {sp_init:#x} -> {sp_end:#x}"
+    assert resume_seen[0] == 1, f"Expected orig_vdf_send resume reached once, got {resume_seen[0]}"
+    assert resume_r4_r8 == [VDF_IF_VA, VDF_IF_VA + 8], f"Relocated prologue mismatch: {resume_r4_r8}"
+    assert cacheflushes[0] == 2, f"Expected 2 ARM cacheflush calls (pill+badge), got {cacheflushes[0]}"
+    assert sp_end == sp_init and ret_r0 == 0, f"Stack/ret mismatch: sp={sp_end:#x}/{sp_init:#x} r0={ret_r0}"
     assert rhits == 1, f"Expected render_hook_hits=1, got {rhits}"
-    assert nz9 == (380 * 30 + 112 * 22), f"Expected exact pill+badge repaint (13864 px), got {nz9}"
-    print(f"[PASS 9/9] Synchronous PRE-swapBuffers hook (0x63ebe0) PASS (cb+ESRAM composited BEFORE swap, SP balanced, {nz9} px!)")
+    assert nz9 == (380 * 30 + 112 * 22), f"Expected exact pill+badge composite (13864 px), got {nz9}"
+    print(f"[PASS 9/9] Synchronous POST-GPU VDF Commit Hook (0x70b08a) PASS (BitmapImpl VA+cacheflush+trampoline, {nz9} px!)")
 
-    print("ALL 9/9 GYROLOG V5 STREAMING ON-CARD + PRE-SWAP ZERO-FLICKER UNICORN TESTS PASSED!")
+    print("ALL 9/9 GYROLOG V5 STREAMING ON-CARD + POST-GPU VDF COMMIT UNICORN TESTS PASSED!")
     return 0
 
 
