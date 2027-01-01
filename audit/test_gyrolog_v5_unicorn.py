@@ -590,9 +590,111 @@ def main() -> int:
     )
     assert r8["osd_mid_badge_nz"] == 112 * 22, f"Expected persistent 112x22 corner badge, got {r8['osd_mid_badge_nz']} px"
     assert r8["osd_final_nz"] == 0, f"Expected corner badge cleanly erased on MOD OFF, leftover={r8['osd_final_nz']}"
-    print(f"[PASS 8/8] Persistent red corner error badge PASS ({r8['osd_mid_badge_nz']} px stayed lit after banner expired, cleanly erased on OFF)")
+    print(f"[PASS 8/9] Persistent red corner error badge PASS ({r8['osd_mid_badge_nz']} px stayed lit after banner expired, cleanly erased on OFF)")
 
-    print("ALL 8/8 GYROLOG V5 STREAMING ON-CARD + OSD TOAST + ERROR BADGE UNICORN TESTS PASSED!")
+    # 9. Synchronous post-GraphicsEngine::renderFrame hook + Thumb-2 trampoline verification!
+    #    Simulates Sony's renderFrame wiping ESRAM clean, and proves gyro5_render_hook synchronously
+    #    repaints both the green toast pill AND red corner error badge BEFORE returning (0 flicker!).
+    mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    with UNI_ELF.open("rb") as f:
+        elf = ELFFile(f)
+        code = elf.get_section_by_name(".text").data()
+        syms = {s.name: s["st_value"] for s in elf.get_section_by_name(".symtab").iter_symbols() if s.name}
+
+    mu.mem_map(MOD_BASE, (len(code) + 4096 + 0xFFF) & ~0xFFF)
+    mu.mem_write(MOD_BASE, code)
+    bss_va = MOD_BASE + syms["__smod_bss"]
+    hook_va = MOD_BASE + syms["gyro5_render_hook"]
+
+    # Apply exact TGT1 word patches using live ILCE-6600 libObj.so base (0x05C12000 from osd_probe_run1!)
+    LIBOBJ_BASE = 0x05C12000
+    SLOT0C_VA = LIBOBJ_BASE + 0x0063E9EC
+    RESUME_VA = LIBOBJ_BASE + 0x005F3974
+    mu.mem_write(MOD_BASE + (syms["gyro5_tramp_slot0c"] & ~1), struct.pack("<I", SLOT0C_VA | 1))
+    mu.mem_write(MOD_BASE + (syms["gyro5_tramp_resume"] & ~1), struct.pack("<I", RESUME_VA | 1))
+
+    # Map mock libObj.so pages + single ESRAM OSD buffer + stack + sentinel
+    mu.mem_map(SLOT0C_VA & ~0xFFF, 0x2000)
+    mu.mem_map(RESUME_VA & ~0xFFF, 0x2000)
+    # mock_slot_0c: movs r0, #1; bx lr (01 20 70 47)
+    mu.mem_write(SLOT0C_VA, bytes.fromhex("01207047"))
+    # mock_render_resume: add sp, #8; pop {r4, r5, r7, pc} (02 b0 b0 bd)
+    mu.mem_write(RESUME_VA, bytes.fromhex("02b0b0bd"))
+
+    OSD_ESRAM = 0x50100000
+    OSD_SZ = 0x00096000
+    mu.mem_map(OSD_ESRAM, OSD_SZ)
+    mu.mem_map(STACK_BASE, STACK_SIZE)
+    mu.mem_map(0x0000F000, 0x2000)
+    mu.mem_write(RET_SENTINEL, b"\x00\xbf\xfe\xe7")
+
+    # Initialize shared ST BSS with active green toast + active red corner badge
+    mu.mem_write(bss_va + 0, struct.pack("<I", 0x47595235))   # magic = GYR5
+    mu.mem_write(bss_va + 20, struct.pack("<I", 1))           # active = 1
+    mu.mem_write(bss_va + 110, struct.pack("<H", 1))          # toast_active = 1
+    mu.mem_write(bss_va + 116, struct.pack("<H", 0x1B8F))     # toast_accent = GREEN
+    mu.mem_write(bss_va + 118, struct.pack("<H", 1))          # err_badge_active = 1
+    mu.mem_write(bss_va + 120, struct.pack("<Q", 999_000_000))# toast_until_us
+    mu.mem_write(bss_va + 128, b"GYRO SAVED G0001.R5\x00")
+    mu.mem_write(bss_va + 160, b"!LOW SD\x00")
+
+    maps9 = f"{OSD_ESRAM:08x}-{OSD_ESRAM + OSD_SZ:08x} rw-s fe33a000 00:05 456 /dev/mem\n".encode("ascii")
+    fds9: dict[int, int] = {}
+    slot0c_seen = [0]
+    resume_wiped = [0]
+
+    def hook_code9(uc: Uc, addr: int, sz: int, ud: Any) -> None:
+        if addr == RET_SENTINEL:
+            uc.emu_stop()
+        elif addr == SLOT0C_VA:
+            slot0c_seen[0] += 1
+        elif addr == RESUME_VA:
+            # Simulate Sony's GraphicsEngine::renderFrame wiping the entire OSD buffer!
+            uc.mem_write(OSD_ESRAM, b"\x00" * (640 * 70 * 2))
+            resume_wiped[0] += 1
+
+    def hook_intr9(uc: Uc, intno: int, ud: Any) -> None:
+        nr = uc.reg_read(UC_ARM_REG_R7)
+        r0 = uc.reg_read(UC_ARM_REG_R0)
+        r1 = uc.reg_read(UC_ARM_REG_R1)
+        r2 = uc.reg_read(UC_ARM_REG_R2)
+        if nr == 5:  # open /proc/self/maps
+            fds9[10] = 0
+            uc.reg_write(UC_ARM_REG_R0, 10)
+        elif nr == 3:  # read
+            pos = fds9[r0]
+            ch = maps9[pos : pos + r2]
+            fds9[r0] = pos + len(ch)
+            if ch:
+                uc.mem_write(r1, ch)
+            uc.reg_write(UC_ARM_REG_R0, len(ch))
+        elif nr == 6:  # close
+            uc.reg_write(UC_ARM_REG_R0, 0)
+        elif nr == 263:  # clock_gettime
+            uc.mem_write(r1, struct.pack("<II", 1, 0))
+            uc.reg_write(UC_ARM_REG_R0, 0)
+        else:
+            raise RuntimeError(f"Unexpected syscall in render_hook: {nr}")
+
+    mu.hook_add(UC_HOOK_CODE, hook_code9)
+    mu.hook_add(UC_HOOK_INTR, hook_intr9)
+    sp_init = STACK_BASE + STACK_SIZE - 0x200
+    mu.reg_write(UC_ARM_REG_SP, sp_init)
+    mu.reg_write(UC_ARM_REG_R0, 0x12345678)
+    mu.reg_write(UC_ARM_REG_LR, RET_SENTINEL | 1)
+    mu.emu_start(hook_va, RET_SENTINEL, count=2_000_000)
+
+    sp_end = mu.reg_read(UC_ARM_REG_SP)
+    rhits = struct.unpack("<I", bytes(mu.mem_read(bss_va + 112, 4)))[0]
+    raw9 = bytes(mu.mem_read(OSD_ESRAM, 640 * 70 * 2))
+    nz9 = sum(1 for i in range(0, len(raw9), 2) if raw9[i] or raw9[i + 1])
+    assert slot0c_seen[0] == 1 and resume_wiped[0] == 1, f"Trampoline failed: slot0c={slot0c_seen}, resume={resume_wiped}"
+    assert sp_end == sp_init, f"Stack imbalance across trampoline: {sp_init:#x} -> {sp_end:#x}"
+    assert rhits == 1, f"Expected render_hook_hits=1, got {rhits}"
+    assert nz9 == (380 * 30 + 112 * 22), f"Expected exact pill+badge repaint (13864 px), got {nz9}"
+    print(f"[PASS 9/9] Synchronous post-renderFrame hook + Thumb-2 trampoline PASS (slot0c+resume OK, SP balanced, {nz9} px repainted after Sony wipe!)")
+
+    print("ALL 9/9 GYROLOG V5 STREAMING ON-CARD + POST-RENDERFRAME ZERO-FLICKER UNICORN TESTS PASSED!")
     return 0
 
 

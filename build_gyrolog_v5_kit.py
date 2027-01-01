@@ -269,9 +269,17 @@ typedef struct {
     uint16_t osd_w;              /* +104 : active OSD width px */
     uint16_t osd_h;              /* +106 : active OSD height px */
     uint16_t osd_stride_px;      /* +108 : row stride in u16 pixels */
-    uint16_t toast_active;       /* +110 : 1 while pill is drawn on OSD */
-    uint32_t pad[4];             /* +112..127 */
+    volatile uint16_t toast_active; /* +110 : 1 while pill is active */
+    volatile uint32_t render_hook_hits; /* +112 : synchronous renderFrame hook counter */
+    volatile uint16_t toast_accent;     /* +116 : active pill RGBA4444 accent */
+    volatile uint16_t err_badge_active; /* +118 : 1 while persistent corner badge active */
+    volatile uint64_t toast_until_us;   /* +120 : monotonic expiry timestamp */
+    char     toast_text[32];     /* +128 : shared pill text (UI hook + worker) */
+    char     err_tag[16];        /* +160 : shared persistent corner badge text */
+    uint32_t pad[20];            /* +176..255 */
 } gyro5_state_t;
+
+extern void gyro5_orig_render_frame(void *gfxeng) __attribute__((visibility("hidden")));
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define ST ((gyro5_state_t *)__smod_bss)
@@ -401,15 +409,9 @@ static void f_hex8(fmt_t *f, uint32_t v) {
     for (int s = 28; s >= 0; s -= 4) f_ch(f, H[(v >> (uint32_t)s) & 0xFu]);
 }
 
-/* ---- Compact 5x7 font & fail-safe floating OSD toast renderer ---- */
+/* ---- Compact 5x7 font & synchronous post-renderFrame OSD renderer ---- */
 typedef struct {
-    uint64_t until_us;
-    uint64_t last_draw_us;
-    uint64_t last_err_draw_us;
-    uint16_t accent;
-    uint8_t  err_badge_active;
-    char     text[32];
-    char     err_tag[12];
+    uint32_t unused;
 } osd_toast_t;
 
 static const uint8_t *osd_glyph5x7(char c) {
@@ -613,116 +615,119 @@ static void osd_refresh_live_surfaces(void) {
 }
 
 static void osd_render_err_badge(const osd_toast_t *t, int clear) {
+    (void)t;
     osd_refresh_live_surfaces();
     if (!ST->osd_a) return;
-    osd_draw_err_badge_to(ST->osd_a, t ? t->err_tag : 0, clear);
+    osd_draw_err_badge_to(ST->osd_a, ST->err_tag, clear);
     if (ST->osd_b && ST->osd_b != ST->osd_a) {
-        osd_draw_err_badge_to(ST->osd_b, t ? t->err_tag : 0, clear);
+        osd_draw_err_badge_to(ST->osd_b, ST->err_tag, clear);
     }
     __asm__ volatile("dsb" ::: "memory");
 }
 
 static void osd_set_err_badge(osd_toast_t *t, const char *tag) {
+    (void)t;
     if (!tag || !tag[0]) {
-        if (t->err_badge_active) {
-            t->err_badge_active = 0;
-            osd_render_err_badge(t, 1);
+        if (ST->err_badge_active) {
+            ST->err_badge_active = 0u;
+            __asm__ volatile("dmb" ::: "memory");
+            osd_render_err_badge(0, 1);
         }
         return;
     }
     uint32_t i = 0;
-    for (; i < 11u && tag[i]; i++) t->err_tag[i] = tag[i];
-    t->err_tag[i] = 0;
-    t->err_badge_active = 1;
-    t->last_err_draw_us = mono_us();
-    osd_render_err_badge(t, 0);
+    for (; i < 11u && tag[i]; i++) ST->err_tag[i] = tag[i];
+    ST->err_tag[i] = 0;
+    __asm__ volatile("dmb" ::: "memory");
+    ST->err_badge_active = 1u;
+    osd_render_err_badge(0, 0);
 }
 
 static void osd_render_toast(const osd_toast_t *t, int clear) {
+    (void)t;
     osd_refresh_live_surfaces();
     if (!ST->osd_a) {
         if (clear) ST->toast_active = 0u;
         return;
     }
-    osd_draw_pill_to(ST->osd_a, t ? t->text : 0, t ? t->accent : 0u, clear);
+    osd_draw_pill_to(ST->osd_a, ST->toast_text, ST->toast_accent, clear);
     if (ST->osd_b && ST->osd_b != ST->osd_a) {
-        osd_draw_pill_to(ST->osd_b, t ? t->text : 0, t ? t->accent : 0u, clear);
+        osd_draw_pill_to(ST->osd_b, ST->toast_text, ST->toast_accent, clear);
     }
     __asm__ volatile("dsb" ::: "memory");
-    ST->toast_active = clear ? 0u : 1u;
+    if (clear) ST->toast_active = 0u;
 }
 
 static void osd_show_toast(osd_toast_t *t, uint32_t code, uint32_t arg, const char *msg, uint16_t accent, uint32_t dur_us) {
+    (void)t;
     ST->toast_code = code;
     ST->toast_arg = arg;
     ST->toast_seq++;
     uint32_t i = 0;
-    for (; i < 31u && msg[i]; i++) t->text[i] = msg[i];
-    t->text[i] = 0;
-    t->accent = accent;
+    for (; i < 31u && msg[i]; i++) ST->toast_text[i] = msg[i];
+    ST->toast_text[i] = 0;
+    ST->toast_accent = accent;
     uint64_t now = mono_us();
-    t->last_draw_us = now;
-    t->until_us = dur_us ? (now + (uint64_t)dur_us) : 0ULL;
-    osd_render_toast(t, 0);
+    ST->toast_until_us = dur_us ? (now + (uint64_t)dur_us) : 0ULL;
+    __asm__ volatile("dmb" ::: "memory");
+    ST->toast_active = 1u;
+    /* Immediate initial paint so toast appears even if Sony's HUD is completely static;
+     * subsequent repaints happen synchronously inside gyro5_render_hook (zero flicker!). */
+    osd_render_toast(0, 0);
 }
 
-static int osd_pill_intact(uint32_t fb_va, uint16_t accent) {
-    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
-    if (!fb_va || w < 320u || h < 240u || stride < w) return 1;
-    uint32_t bw = (w >= 420u) ? 380u : (w - 32u);
-    uint32_t bx = (w - bw) >> 1;
-    uint32_t by = 32u;
-    const volatile uint16_t *fb = (const volatile uint16_t *)(uintptr_t)fb_va;
-    return (fb[by * stride + bx] == accent) && (fb[(by + 29u) * stride + (bx + bw - 1u)] == accent);
-}
-
-static int osd_err_badge_intact(uint32_t fb_va) {
-    uint32_t w = ST->osd_w, h = ST->osd_h, stride = ST->osd_stride_px;
-    if (!fb_va || w < 320u || h < 240u || stride < w) return 1;
-    uint32_t bw = 112u;
-    uint32_t bx = w - bw - 12u;
-    uint32_t by = 8u;
-    const volatile uint16_t *fb = (const volatile uint16_t *)(uintptr_t)fb_va;
-    return (fb[by * stride + bx] == OSD_COL_WHITE) && (fb[(by + 1u) * stride + (bx + 1u)] == OSD_COL_RED);
-}
-
+/* Worker expiry check only (NEVER races Sony's renderer with polling repaints!) */
 static void osd_tick_toast(osd_toast_t *t) {
-    uint64_t now = mono_us();
-    int need_maps = (ST->toast_active && t->until_us != 0ULL) || t->err_badge_active;
-    if (!need_maps) return;
+    (void)t;
+    if (!ST->toast_active || ST->toast_until_us == 0ULL) return;
+    if (mono_us() >= ST->toast_until_us) {
+        ST->toast_until_us = 0ULL;
+        osd_render_toast(0, 1);
+    }
+}
 
+/* ---- Synchronous Hook on ux::gfxeng::GraphicsEngine::renderFrame (libObj.so + 0x5f3968) ----
+ * Runs directly on Sony's UI thread right after Sony finishes drawing its HUD!
+ * Zero race -> ZERO flicker; zero work when no toast/error is active -> zero CPU overhead! */
+__attribute__((visibility("default")))
+void gyro5_render_hook(void *gfxeng) {
+    gyro5_orig_render_frame(gfxeng);
+
+    if (ST->magic != GYRO5_MAGIC || !ST->active) return;
+    ST->render_hook_hits++;
+    if (!ST->toast_active && !ST->err_badge_active) return;
+
+    uint64_t now = mono_us();
     osd_refresh_live_surfaces();
     if (!ST->osd_a) {
-        if (ST->toast_active && t->until_us != 0ULL && now >= t->until_us) {
-            t->until_us = 0ULL;
+        if (ST->toast_active && ST->toast_until_us != 0ULL && now >= ST->toast_until_us) {
+            ST->toast_until_us = 0ULL;
             ST->toast_active = 0u;
         }
         return;
     }
 
-    if (ST->toast_active && t->until_us != 0ULL) {
-        if (now >= t->until_us) {
-            t->until_us = 0ULL;
+    if (ST->toast_active) {
+        if (ST->toast_until_us != 0ULL && now >= ST->toast_until_us) {
+            ST->toast_until_us = 0ULL;
+            ST->toast_active = 0u;
             osd_draw_pill_to(ST->osd_a, 0, 0u, 1);
             if (ST->osd_b && ST->osd_b != ST->osd_a) osd_draw_pill_to(ST->osd_b, 0, 0u, 1);
-            __asm__ volatile("dsb" ::: "memory");
-            ST->toast_active = 0u;
-        } else if (!osd_pill_intact(ST->osd_a, t->accent) ||
-                   (ST->osd_b && ST->osd_b != ST->osd_a && !osd_pill_intact(ST->osd_b, t->accent))) {
-            osd_draw_pill_to(ST->osd_a, t->text, t->accent, 0);
-            if (ST->osd_b && ST->osd_b != ST->osd_a) osd_draw_pill_to(ST->osd_b, t->text, t->accent, 0);
-            __asm__ volatile("dsb" ::: "memory");
+        } else {
+            osd_draw_pill_to(ST->osd_a, ST->toast_text, ST->toast_accent, 0);
+            if (ST->osd_b && ST->osd_b != ST->osd_a) {
+                osd_draw_pill_to(ST->osd_b, ST->toast_text, ST->toast_accent, 0);
+            }
         }
     }
 
-    if (t->err_badge_active) {
-        if (!osd_err_badge_intact(ST->osd_a) ||
-            (ST->osd_b && ST->osd_b != ST->osd_a && !osd_err_badge_intact(ST->osd_b))) {
-            osd_draw_err_badge_to(ST->osd_a, t->err_tag, 0);
-            if (ST->osd_b && ST->osd_b != ST->osd_a) osd_draw_err_badge_to(ST->osd_b, t->err_tag, 0);
-            __asm__ volatile("dsb" ::: "memory");
+    if (ST->err_badge_active) {
+        osd_draw_err_badge_to(ST->osd_a, ST->err_tag, 0);
+        if (ST->osd_b && ST->osd_b != ST->osd_a) {
+            osd_draw_err_badge_to(ST->osd_b, ST->err_tag, 0);
         }
     }
+    __asm__ volatile("dsb" ::: "memory");
 }
 
 static void fmt_toast_num(char out[32], const char *prefix, uint32_t val, const char *suffix) {
@@ -786,7 +791,8 @@ static void write_status(const char *state, const char *last_file, uint32_t driv
     f_str(&f, "FREE_MB="); f_u32(&f, ST->last_free_mb); f_ch(&f, '\n');
     f_str(&f, "OVERFLOWS="); f_u32(&f, ST->last_overflows); f_ch(&f, '\n');
     f_str(&f, "LAST_ERR=0x"); f_hex8(&f, (uint32_t)ST->last_err); f_ch(&f, '\n');
-    f_str(&f, "TOAST="); f_u32(&f, ST->toast_code); f_ch(&f, '\n');
+    f_str(&f, "TOAST="); f_u32(&f, ST->toast_code);
+    f_str(&f, " RHOOK_HITS="); f_u32(&f, ST->render_hook_hits); f_ch(&f, '\n');
     f_str(&f, "OSD_A=0x"); f_hex8(&f, ST->osd_a); f_str(&f, " OSD_B=0x"); f_hex8(&f, ST->osd_b);
     f_str(&f, " OSD_WH="); f_u32(&f, ST->osd_w); f_ch(&f, 'x'); f_u32(&f, ST->osd_h); f_ch(&f, '\n');
     int fd = sc3(SYS_open, (int)STATUS_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1429,7 +1435,7 @@ static void gyro5_worker_body(void) {
                     last_ring_idx = ridx;
                 }
                 osd_tick_toast(&toast);
-                sleep_ns((ST->toast_active || toast.err_badge_active) ? 10000000u : CFG_IDLE_POLL_NS);
+                sleep_ns(CFG_IDLE_POLL_NS);
                 continue;
             }
 
@@ -1586,6 +1592,72 @@ __attribute__((visibility("default"))) void gyro5_off(int reason) {
 }
 '''
 
+TRAMPOLINE_S = r'''/* Position-independent Thumb-2 trampoline for ux::gfxeng::GraphicsEngine::renderFrame
+ * Target: Sony ILCE-6600 FW 1.10 (libObj.so + 0x005f3968, 12-byte prologue: b0b5044682b000af4bf03cf8)
+ *
+ * core.bin (TGT1 word_patches) relocates gyro5_tramp_slot0c and gyro5_tramp_resume using live
+ * maps_lib_base("libObj.so") BEFORE installing the hook and BEFORE gyro5_on() runs.
+ */
+.syntax unified
+.thumb
+.section .text
+
+.balign 4
+.global gyro5_orig_render_frame
+.hidden gyro5_orig_render_frame
+.thumb_func
+gyro5_orig_render_frame:
+    push {r4, r5, r7, lr}
+    mov  r4, r0
+    sub  sp, #8
+    add  r7, sp, #0
+    ldr.w r3, gyro5_tramp_slot0c
+    blx  r3
+    ldr.w pc, gyro5_tramp_resume
+
+.balign 4
+.global gyro5_tramp_slot0c
+.hidden gyro5_tramp_slot0c
+gyro5_tramp_slot0c:
+    .word 0x0063e9ed
+
+.global gyro5_tramp_resume
+.hidden gyro5_tramp_resume
+gyro5_tramp_resume:
+    .word 0x005f3975
+
+.section .note.GNU-stack,"",%progbits
+'''
+
+TARGETS_SPEC = {
+    "targets": [
+        {
+            "oril_b8": "0x6450E500",
+            "oril_bc": "0x000D103C",
+            "hooks": [
+                {
+                    "lib": "libObj.so",
+                    "offset": "0x005f3968",
+                    "orig_hex": "b0b5044682b000af4bf03cf8",
+                    "handler_sym": "gyro5_render_hook",
+                }
+            ],
+            "word_patches": [
+                {
+                    "symbol": "gyro5_tramp_slot0c",
+                    "lib": "libObj.so",
+                    "value": "0x0063e9ed",
+                },
+                {
+                    "symbol": "gyro5_tramp_resume",
+                    "lib": "libObj.so",
+                    "value": "0x005f3975",
+                },
+            ],
+        }
+    ]
+}
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -1675,8 +1747,8 @@ def c_array(name: str, data: bytes) -> str:
     return f"static const unsigned char {name}[{len(data)}] = {{\n" + "\n".join(rows) + "\n};\n"
 
 
-def compile_mod(src_c: Path, obj_out: Path, elf_out: Path, extra_defs: list[str]) -> dict[str, Any]:
-    run([
+def compile_mod(src_c: Path, tramp_s: Path, obj_out: Path, tramp_obj: Path, elf_out: Path, extra_defs: list[str]) -> dict[str, Any]:
+    common = [
         str(ZIG), "cc",
         "--target=thumb-linux-gnueabi",
         "-mcpu=cortex_a5+vfp3d16", "-mno-unaligned-access",
@@ -1687,10 +1759,12 @@ def compile_mod(src_c: Path, obj_out: Path, elf_out: Path, extra_defs: list[str]
         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
         "-Wall", "-Wextra", "-Werror", "-fpie", "-fvisibility=hidden",
         *extra_defs,
-        "-c", str(src_c), "-o", str(obj_out),
-    ])
+    ]
+    run([*common, "-c", str(src_c), "-o", str(obj_out)])
+    run([*common, "-c", str(tramp_s), "-o", str(tramp_obj)])
     audit_obj_relocs(obj_out)
-    run([str(ZIG), "ld.lld", "--build-id=none", "-T", str(MOD_LD), str(obj_out), "-o", str(elf_out)])
+    audit_obj_relocs(tramp_obj)
+    run([str(ZIG), "ld.lld", "--build-id=none", "-T", str(MOD_LD), str(obj_out), str(tramp_obj), "-o", str(elf_out)])
     return audit_mod_elf(elf_out)
 
 
@@ -1704,12 +1778,17 @@ def main() -> None:
 
     src_c = STAGE / "gyrolog_v5_a6600_20210810.c"
     src_c.write_text(GYRO5_C, encoding="utf-8")
+    tramp_s = STAGE / "gyro5_trampoline.S"
+    tramp_s.write_text(TRAMPOLINE_S, encoding="utf-8")
+    targets_json = STAGE / "targets_a6600_20210810.json"
+    targets_json.write_text(json.dumps(TARGETS_SPEC, indent=2) + "\n", encoding="utf-8")
 
-    # 1. Production SMOD v2 mod
+    # 1. Production SMOD v2 mod (with ORIL-locked TGT1 renderFrame hook + word_patches!)
     prod_obj = OUT / "gyrolog_v5.o"
+    prod_tramp = OUT / "gyro5_trampoline.o"
     prod_elf = OUT / "gyrolog_v5.elf"
     prod_mod = OUT / "GyroLogV5_a6600_20210810.mod"
-    prod_audit = compile_mod(src_c, prod_obj, prod_elf, [])
+    prod_audit = compile_mod(src_c, tramp_s, prod_obj, prod_tramp, prod_elf, [])
 
     pack_res = subprocess.run(
         [
@@ -1717,7 +1796,8 @@ def main() -> None:
             "--elf", str(prod_elf),
             "--name", "GyroLogV5",
             "--on", "gyro5_on", "--off", "gyro5_off",
-            "--bss", "128",
+            "--bss", "256",
+            "--targets-json", str(targets_json),
             "--out", str(prod_mod),
         ],
         cwd=LOADER_ROOT, capture_output=True, text=True,
@@ -1728,12 +1808,13 @@ def main() -> None:
     mod_bytes = prod_mod.read_bytes()
     mod_sha = sha256_bytes(mod_bytes)
     smod_info = parse_smod(mod_bytes)
-    assert smod_info.name == "GyroLogV5" and smod_info.hook_count == 0 and smod_info.lifecycle
+    assert smod_info.name == "GyroLogV5" and smod_info.has_targets and smod_info.lifecycle
 
     # 2. Unicorn-testable ELF (inline worker + small flush threshold = 4 samples to exercise streaming!)
     uni_obj = OUT / "gyrolog_v5_uni.o"
+    uni_tramp = OUT / "gyro5_trampoline_uni.o"
     uni_elf = OUT / "GyroLogV5_a6600_unicorn_test.elf"
-    uni_audit = compile_mod(src_c, uni_obj, uni_elf, [
+    uni_audit = compile_mod(src_c, tramp_s, uni_obj, uni_tramp, uni_elf, [
         "-DUNICORN_RUN_INLINE=1",
         "-DCFG_FLUSH_SAMPLES=4u",
         "-DCFG_POLL_NS=1000u",

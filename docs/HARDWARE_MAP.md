@@ -72,3 +72,7 @@ Captured 100% read-only inside `im.elf` (`PID 149`) across USB / Menu / Live Vie
 - **Menu / USB (`SNAP 1..3`):** Two `0x96000` (`640×480` RGBA4444) `/dev/stream` buffers mapped (`off=0x23a80000` + `off=0x23b16000`), plus two `0x81000` `/dev/stream` buffers (`off=0x23c30000` + `off=0x23cb0000`).
 - **Live View & Movie REC (`SNAP 4..5`):** Sony **UNMAPS `off=0x23a80000` completely** and switches the active `0x96000` (`640×480` RGBA4444) plane to **single-buffered ESRAM `/dev/mem` (`off=0xfe33a000`)**!
 - **Mandatory Safety Rule:** NEVER cache an OSD VA across Menu → Live View → Movie mode switches! Always re-scan `/proc/self/maps` right before every draw (`osd_refresh_live_surfaces()`) AND always finish `Fsys_WriteAndFlush` + `Fsys_Close` + `Fsys_Stat` before drawing any post-REC toast!
+- **Synchronous Post-Render Hook (`libObj.so`, `TGT1` ORIL-locked):**
+  - `libObj.so` live RX size = `0x012fd000` (exact match to unpacked ref `0x12fc580` page-rounded).
+  - `ux::gfxeng::GraphicsEngine::renderFrame` = `libObj.so + 0x005f3968` (12-byte fail-closed prologue `b0b5044682b000af4bf03cf8`, calls `GraphicsSystem_slot_0C` at `+0x0063e9ec`, resumes at `+0x005f3974`).
+  - `GyroLogV5` hooks `renderFrame` via `core.bin`'s `TGT1` trailer (`word_patches` relocate trampoline dynamically at load) and paints active toasts / persistent corner error badges synchronously right after `gyro5_orig_render_frame(gfxeng)` returns — zero polling race, zero flicker!
