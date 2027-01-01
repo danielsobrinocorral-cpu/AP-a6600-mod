@@ -148,10 +148,10 @@ GYRO5_C = r'''/* GyroLog v5 (SMOD v2) — Unlimited Streaming On-Card /GYROLOG/ 
 #define CFG_WARN_FREE_MB          512u   /* Set low_space_warn flag if SD < 512 MiB free */
 #endif
 #ifndef CFG_TOAST_OK_US
-#define CFG_TOAST_OK_US           2500000u /* 2.5 s floating toast for READY / SAVED */
+#define CFG_TOAST_OK_US           5000000u /* 5.0 s floating toast for READY / SAVED */
 #endif
 #ifndef CFG_TOAST_WARN_US
-#define CFG_TOAST_WARN_US         6000000u /* 6.0 s full warning banner, then persistent corner badge */
+#define CFG_TOAST_WARN_US         8000000u /* 8.0 s full warning banner, then persistent corner badge */
 #endif
 
 /* Known Sony CXD90045 /dev/stream & /dev/mem RGBA4444 OSD surface sizes */

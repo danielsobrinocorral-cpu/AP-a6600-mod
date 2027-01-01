@@ -88,7 +88,7 @@ PINNED_LOADER_INPUTS = {
     ),
     "GyroLogV5_a6600_20210810.mod": (
         PORT / "build" / "gyrolog_v5" / "GyroLogV5_a6600_20210810.mod",
-        "785d347a4032e5f14e3eaaad8287bdfb3f228165fb060a9f18117fa5d7478f67",
+        "6341e31a9c81b6c8f5021237affe57a0cd8b86b8733ef2185bdea7a37293815a",
         0o600,
     ),
 }
