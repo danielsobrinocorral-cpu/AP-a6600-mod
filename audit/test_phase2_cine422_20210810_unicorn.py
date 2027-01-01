@@ -380,6 +380,15 @@ def test_suite_a() -> None:
     check(extra["mounted_dcv_after"] == {}, "DCV completely unmounted after OFF")
     check(all(extra["after_off_pages"][k] == stk[k] for k in stk), "All-I cine_off restores 100% byte-identical stock /dev/mem")
 
+    # 4b. 4K 10b 422 Z90 (mode=3) @ 150 Mbps + GOP Stock + Debayer Stock
+    log, stk, on_p, mnt, extra = run_cine_harness([3, 1, 2, 1, 0])
+    check("CINE_ON rsn=1 cfg=31210 st=ok dcv=sss nr=-" in log, f"Z90 422+150M log OK: {log.splitlines()[0]!r}")
+    check(read_bytes(on_p, ROW_BASE + 0x25, 6) == bytes([0x7A, 0x33, 0x02, 0x01, 0x04, 0x06]), "Z90 4K prof = 4K 10b 422 Z90")
+    check(read_bytes(on_p, CH_4K_BASE, 6) == bytes([0x01, 0x02, 0x01, 0x03, 0x04, 0x06]), "Z90 4K ch = 4K 10b 422 Z90")
+    check(read_u32(on_p, ROW_BASE + 0x38) == 0x0022B09C, "Z90 4K bitrate unlocked to 150 Mbps")
+    check(read_bytes(on_p, ROW_BASE + 10 * 0x64 + 0x25, 6) == bytes([0x7A, 0x33, 0x02, 0x01, 0x04, 0x06]), "Z90 upgrades HD row 10 to 10b 422")
+    check(all(extra["after_off_pages"][k] == stk[k] for k in stk), "Z90 cine_off restores 100% byte-identical stock /dev/mem")
+
     # 5. Fail-closed check against July 2020 ORIL header
     log, stk, on_p, _mnt, _extra = run_cine_harness([1, 0, 2, 1, 0], override_oril=(0x644F7A00, 0x000CF70C), do_off=False)
     check("st=oril_err" in log, f"July 2020 ORIL rejected fail-closed: {log.strip()!r}")

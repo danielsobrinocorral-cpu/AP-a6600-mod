@@ -199,10 +199,11 @@ def main() -> None:
     assert old_block in src_txt, "Upstream cine422.c TARGET_A6100 anchor missing"
     patched_txt = src_txt.replace(old_block, new_block, 1)
 
-    # Strict native/hardware-proven modes ONLY (ZERO invented 8-bit 4:2:2 modes!):
-    #   mode 0 = Stock 420     (DEFAULT: Sony stock 8-bit 4:2:0)
-    #   mode 1 = 4K 10b 420    (AlphaPrism hardware-proven High 10 L5.1, PredMode=1, EbcMode=(4,6), <= 240M)
-    #   mode 2 = 4K 10b 422 I  (AlphaPrism hardware-proven High 4:2:2 L5.1 10b All-Intra, PredMode=0, EbcMode=(6,6), 100M)
+    # Strict native/hardware-proven modes ONLY:
+    #   mode 0 = Stock 420      (DEFAULT: Sony stock 8-bit 4:2:0)
+    #   mode 1 = 4K 10b 420     (High 10 L5.1, PredMode=1, EbcMode=(4,6), <= 240M)
+    #   mode 2 = 4K 10b 422 I   (High 4:2:2 L5.1 10b All-Intra, PredMode=0, EbcMode=(6,6), 100M)
+    #   mode 3 = 4K 10b 422 Z90 (High 4:2:2 L5.1 10b inter-frame, PredMode=3, EbcMode=(4,6), <= 240M)
     old_apply = (
         "#elif defined(CINE_NO_HD1080)\n"
         "    int want_hd_10b = (on && mode < 3u);\n"
@@ -223,24 +224,26 @@ def main() -> None:
     )
     new_apply = (
         "#elif defined(CINE_NO_HD1080)\n"
-        "    static const uint8_t PROF_4K_TBL[3][6] = {\n"
+        "    static const uint8_t PROF_4K_TBL[4][6] = {\n"
         "        {0x64u, 0x33u, 0x01u, 0x00u, 0x05u, 0x07u}, /* 0: Stock 420 (default) */\n"
         "        {0x6Eu, 0x33u, 0x01u, 0x01u, 0x04u, 0x06u}, /* 1: 4K 10b 420 */\n"
         "        {0x7Au, 0x33u, 0x02u, 0x01u, 0x06u, 0x06u}, /* 2: 4K 10b 422 I */\n"
+        "        {0x7Au, 0x33u, 0x02u, 0x01u, 0x04u, 0x06u}, /* 3: 4K 10b 422 Z90 (inter-frame) */\n"
         "    };\n"
-        "    static const uint8_t CH_4K_TBL[3][6] = {\n"
+        "    static const uint8_t CH_4K_TBL[4][6] = {\n"
         "        {0x00u, 0x01u, 0x01u, 0x03u, 0x05u, 0x07u}, /* 0: Stock 420 (default) */\n"
         "        {0x01u, 0x01u, 0x01u, 0x01u, 0x04u, 0x06u}, /* 1: 4K 10b 420 */\n"
         "        {0x01u, 0x02u, 0x01u, 0x00u, 0x06u, 0x06u}, /* 2: 4K 10b 422 I */\n"
+        "        {0x01u, 0x02u, 0x01u, 0x03u, 0x04u, 0x06u}, /* 3: 4K 10b 422 Z90 (inter-frame) */\n"
         "    };\n"
-        "    int want_hd_10b = (on && (mode == 1u || mode == 2u));\n"
+        "    int want_hd_10b = (on && mode >= 1u && mode <= 3u);\n"
         "    int k4_all_i = (on && mode == 2u);\n"
         "    int k4_no_b = (on && mode == 1u);\n"
         "    uint8_t use_tier = !on ? 0u\n"
         "                     : (mode == 2u) ? 0u\n"
         "                     : (tier < 4u ? tier : 0u);\n"
         "    uint8_t use_gop = on ? (gop < 3u ? gop : 2u) : 2u;\n"
-        "    uint8_t midx = (!on || mode >= 3u) ? 0u : mode;\n"
+        "    uint8_t midx = (!on || mode >= 4u) ? 0u : mode;\n"
         "    const uint8_t *prof_4k = PROF_4K_TBL[midx];\n"
         "    const uint8_t *ch_4k   = CH_4K_TBL[midx];"
     )
@@ -280,7 +283,7 @@ def main() -> None:
             "--bss", "128",
             "--submenu-bss-off", "4",
             "--submenu-cfg", "cine_cfg",
-            "--submenu-item", "Video Mode:0:Stock 420|4K 10b 420|4K 10b 422 I",
+            "--submenu-item", "Video Mode:0:Stock 420|4K 10b 420|4K 10b 422 I|4K 10b 422 Z90",
             "--submenu-item", "4K Bitrate:0:Stock 100M|150 Mbps|200 Mbps|240 Mbps",
             "--submenu-item", "GOP:2:Short no-B|Short|Stock",
             "--submenu-item", "Debayer:1:Soft 50%|Stock",
