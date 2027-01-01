@@ -279,7 +279,7 @@ typedef struct {
     uint32_t pad[20];            /* +176..255 */
 } gyro5_state_t;
 
-extern void gyro5_orig_render_frame(void *gfxeng) __attribute__((visibility("hidden")));
+extern uint32_t gyro5_g_gfx_ctx_slot __attribute__((visibility("hidden")));
 
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define ST ((gyro5_state_t *)__smod_bss)
@@ -686,12 +686,24 @@ static void osd_tick_toast(osd_toast_t *t) {
     }
 }
 
-/* ---- Synchronous Hook on ux::gfxeng::GraphicsEngine::renderFrame (libObj.so + 0x5f3968) ----
- * Runs directly on Sony's UI thread right after Sony finishes drawing its HUD!
- * Zero race -> ZERO flicker; zero work when no toast/error is active -> zero CPU overhead! */
+/* ---- Synchronous PRE-SWAP Hook on GraphicsSystem post-render (libObj.so + 0x63ebe0) ----
+ * Executes at 0x5f39ec — literally ONE instruction BEFORE 0x5f39f0 (bl 0x63e9a8 swapBuffers)!
+ * 1. Replays exact original 0x63ebe0 logic: calls *(ctx + 0x5c) callback if non-NULL.
+ * 2. Paints active toast pill / persistent corner error badge onto the freshly rendered
+ *    buffer BEFORE swapBuffers atomically presents the frame to the LCD/EVF!
+ * Zero polling race, zero post-swap flicker, zero CPU overhead when idle! */
 __attribute__((visibility("default")))
-void gyro5_render_hook(void *gfxeng) {
-    gyro5_orig_render_frame(gfxeng);
+void gyro5_preswap_hook(void) {
+    uint32_t slot_va = gyro5_g_gfx_ctx_slot;
+    if (slot_va >= 0x01000000u) {
+        uint32_t ctx = *(const volatile uint32_t *)(uintptr_t)slot_va;
+        if (ctx >= 0x01000000u) {
+            uint32_t cb = *(const volatile uint32_t *)(uintptr_t)(ctx + 0x5Cu);
+            if (cb >= 0x01000000u) {
+                ((void (*)(void))(uintptr_t)cb)();
+            }
+        }
+    }
 
     if (ST->magic != GYRO5_MAGIC || !ST->active) return;
     ST->render_hook_hits++;
@@ -1592,39 +1604,19 @@ __attribute__((visibility("default"))) void gyro5_off(int reason) {
 }
 '''
 
-TRAMPOLINE_S = r'''/* Position-independent Thumb-2 trampoline for ux::gfxeng::GraphicsEngine::renderFrame
- * Target: Sony ILCE-6600 FW 1.10 (libObj.so + 0x005f3968, 12-byte prologue: b0b5044682b000af4bf03cf8)
- *
- * core.bin (TGT1 word_patches) relocates gyro5_tramp_slot0c and gyro5_tramp_resume using live
- * maps_lib_base("libObj.so") BEFORE installing the hook and BEFORE gyro5_on() runs.
+TRAMPOLINE_S = r'''/* Relocated literal slot for GraphicsSystem g_gfx_ctx pointer (libObj.so + 0x013f67a4).
+ * core.bin (TGT1 word_patches) patches gyro5_g_gfx_ctx_slot = maps_lib_base("libObj.so") + 0x013f67a4
+ * BEFORE installing the pre-swapBuffers hook at libObj.so + 0x0063ebe0.
  */
 .syntax unified
 .thumb
 .section .text
 
 .balign 4
-.global gyro5_orig_render_frame
-.hidden gyro5_orig_render_frame
-.thumb_func
-gyro5_orig_render_frame:
-    push {r4, r5, r7, lr}
-    mov  r4, r0
-    sub  sp, #8
-    add  r7, sp, #0
-    ldr.w r3, gyro5_tramp_slot0c
-    blx  r3
-    ldr.w pc, gyro5_tramp_resume
-
-.balign 4
-.global gyro5_tramp_slot0c
-.hidden gyro5_tramp_slot0c
-gyro5_tramp_slot0c:
-    .word 0x0063e9ed
-
-.global gyro5_tramp_resume
-.hidden gyro5_tramp_resume
-gyro5_tramp_resume:
-    .word 0x005f3975
+.global gyro5_g_gfx_ctx_slot
+.hidden gyro5_g_gfx_ctx_slot
+gyro5_g_gfx_ctx_slot:
+    .word 0x013f67a4
 
 .section .note.GNU-stack,"",%progbits
 '''
@@ -1637,22 +1629,17 @@ TARGETS_SPEC = {
             "hooks": [
                 {
                     "lib": "libObj.so",
-                    "offset": "0x005f3968",
-                    "orig_hex": "b0b5044682b000af4bf03cf8",
-                    "handler_sym": "gyro5_render_hook",
+                    "offset": "0x0063ebe0",
+                    "orig_hex": "044b80b57b441b6800afdb6d",
+                    "handler_sym": "gyro5_preswap_hook",
                 }
             ],
             "word_patches": [
                 {
-                    "symbol": "gyro5_tramp_slot0c",
+                    "symbol": "gyro5_g_gfx_ctx_slot",
                     "lib": "libObj.so",
-                    "value": "0x0063e9ed",
-                },
-                {
-                    "symbol": "gyro5_tramp_resume",
-                    "lib": "libObj.so",
-                    "value": "0x005f3975",
-                },
+                    "value": "0x013f67a4",
+                }
             ],
         }
     ]
