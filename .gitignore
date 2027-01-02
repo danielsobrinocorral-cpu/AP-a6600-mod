@@ -48,6 +48,8 @@ rec_gyro_v3_run*/
 rec_gyro_v4_run*/
 fsys_probe_run*/
 test_clips_*/
+overnight_re/ghidra_projects/
+overnight_re/output/
 
 # Local run logs, receipts & transient probe outputs
 *_receipt.json

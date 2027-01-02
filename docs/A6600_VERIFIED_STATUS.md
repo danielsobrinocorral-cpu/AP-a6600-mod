@@ -65,7 +65,25 @@ All 5 submenu options are 100% clean and verified:
 
 ---
 
-## 3. Future / Optional Next Projects (Not Yet Built)
-1. **5 GHz BCM4339 Wi-Fi (`WiFiSync`) / Fast Wireless Transfer:** Must be compiled from source and live-probed against `LIB_MPR=12665872:409f7b77`.
-2. **Magic-Lantern-Style SD Autoload (`docs/AUTOLOAD_PRISMBOOT_DESIGN.md`):** Design ready (stock SD = 100% stock, modded SD = auto-loads from `PRIVATE/PRISM/`); intentionally deferred until explicitly requested.
-3. **AlphaPrism Upstream Contribution:** Sanitized `ILCE-6600` findings report (zero personal data/binaries).
+## 3. Built Offline — Ready for Live 5-Second Super-Scan & Testing (`38114_05.2021081001`)
+
+All 7 remaining mods plus one unified strictly read-only Super-Scanner are **compiled with Zig, audited (0 NEON, 0 bad libc helpers, 0 forbidden PIC relocs), and Unicorn-verified (9/9 suites, 47/47 checks + 6/6 `--check` PASS)** with zero USB contact. All accept `--scan-report <super_scan_report.txt>` to swap in confirmed Aug 2021 offsets before live testing:
+
+| Kit / Builder Script | `.mod` / `.so` Size | Unicorn Checks | Status & Key Notes |
+|---|---|---|---|
+| **Super-Scanner** (`build_super_scan_20210810_kit.py`) | `13,596 B` `.so` | PASS | Strictly `O_RDONLY`, writes only `/tmp_bt/super_scan_report.txt`, 0 `DT_NEEDED`, 0 forbidden strings |
+| **`WiFiSync`** (`build_wifisync_20210810_kit.py`) | `196,644 B` `.mod` | 5/5 PASS | Built in strict read-only `--dry-run` probe mode (`WS_MODE_DRY_RUN`, `on_allowed=0`) |
+| **`MenuTouchFull`** (`build_menu_touch_full_20210810_kit.py`) | `4,948 B` `.mod` | 3/3 PASS | Single-target `TGT1` ORIL lock; fixed `op_new = 0x000fda9c` (`.rel.plt` verified) |
+| **`PhotonBin 6MP`** (`build_photon_bin_6mp_20210810_kit.py`) | `8,324 B` `.mod` | 4/4 PASS | `TGT1` + runtime ORIL lock, 6-item `SMNU`, Mconv + 1H2H + 6MP Bayer ARW |
+| **`FocusPull`** (`build_focus_pull_20210810_kit.py`) | `4,928 B` `.mod` | 6/6 PASS | Zero-hook, non-blocking `SYS_clone` worker, Cinema S minimum-jerk 257-entry table, Ping-Pong |
+| **`DoubleExposure`** (`build_double_exposure_20210810_kit.py`) | `5,124 B` `.mod` | 5/5 PASS | Exact Sony `Fsys_Open(path,&h,flags)` ABI + `/dev/mmca` lock, 16-bit Uncomp + ARW 2.3 cRAW |
+| **`AfBoxBurst`** (`build_af_box_burst_20210810_kit.py`) | `1,908 B` `.mod` | 4/4 PASS | Indirect `blx` trampoline on `IsAfAreaVisibleInStillMode` + hollow 4-edge GLES2 box |
+| **`OpenGate4K`** (`build_opengate_20210810_kit.py`) | `4,008 B` `.mod` | `--check` PASS | Parameterized `ORIL`, 1 `RLC1` reloc word, fail-closed until live `av-cam.bin` diff |
+
+> **Mutual Exclusions (load one from each pair at a time):**
+> - `PhotonBin 6MP` vs `DoubleExposure`: both hook `libObj.so + 0x00DF1D20` (`MakeRawInfoArea`).
+> - `AfBoxBurst` vs `GyroLogV5`: both hook `libObj.so + 0x00793cf4` (`swapBuffers`).
+
+## 4. Future / Optional Next Projects
+1. **Magic-Lantern-Style SD Autoload (`docs/AUTOLOAD_PRISMBOOT_DESIGN.md`):** Design ready (stock SD = 100% stock, modded SD = auto-loads from `PRIVATE/PRISM/`); intentionally deferred until explicitly requested.
+2. **AlphaPrism Upstream Contribution:** Sanitized `ILCE-6600` findings report (zero personal data/binaries).

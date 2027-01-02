@@ -630,12 +630,16 @@ def main() -> int:
         hook9_va = MOD_BASE + syms9["gyro5_egl_swap_hook"]
 
         LIBOBJ_BASE = 0x45000000
-        RESUME_VA = LIBOBJ_BASE + 0x007875CC
+        RESUME_VA = LIBOBJ_BASE + 0x00793D00
+        MOCK_THIS_VA = 0x46000000
         mu9.mem_write(MOD_BASE + (syms9["gyro5_egl_resume_addr"] & ~1), struct.pack("<I", RESUME_VA | 1))
 
-        # Map mock libObj.so covering GLES2 stubs (0x767000..0x76d000) and EGL resume (0x787000..0x789000)
+        # Map mock libObj.so covering GLES2 stubs (0x767000..0x76d000), swapBuffers resume (0x793000..0x795000),
+        # and mock GraphicsContext3DShaderMusashi 'this' object with [this + 0x168] = EGLDisplay!
         mu9.mem_map(LIBOBJ_BASE + 0x00767000, 0x7000)
-        mu9.mem_map(LIBOBJ_BASE + 0x00787000, 0x2000)
+        mu9.mem_map(LIBOBJ_BASE + 0x00793000, 0x2000)
+        mu9.mem_map(MOCK_THIS_VA, 0x1000)
+        mu9.mem_write(MOCK_THIS_VA + 0x168, struct.pack("<II", 0x12345678, 0x9ABCDEF0))
         gl_traps: dict[int, str] = {}
         for gname, (goff, gsig) in GLES_MOCKS.items():
             va = LIBOBJ_BASE + goff
@@ -645,9 +649,9 @@ def main() -> int:
             mu9.mem_write(va, bytes(sig_b))
             gl_traps[va] = gname
 
-        # Mock resume at 0x007875cc: reverses relocated prologue (add sp, #0x5c; movs r0, #1; pop.w {r4-r11, pc})
-        # Thumb-2: 17 b0 (add sp, #0x5c), 01 20 (movs r0, #1), bd e8 f0 8f (pop.w {r4-r11, pc})
-        mu9.mem_write(RESUME_VA, bytes.fromhex("17b00120bde8f08f"))
+        # Mock resume at 0x00793d00: reverses relocated prologue (add sp, #0xc; movs r0, #1; pop {r4, r7, pc})
+        # Thumb: 03 b0 (add sp, #0xc), 01 20 (movs r0, #1), 90 bd (pop {r4, r7, pc})
+        mu9.mem_write(RESUME_VA, bytes.fromhex("03b0012090bd"))
 
         mu9.mem_map(STACK_BASE, STACK_SIZE)
         mu9.mem_map(0x0000F000, 0x2000)
@@ -752,7 +756,7 @@ def main() -> int:
 
         def invoke_swap() -> tuple[int, int]:
             sp_init = STACK_BASE + STACK_SIZE - 0x200
-            mu9.reg_write(UC_ARM_REG_R0, 0x11110001)
+            mu9.reg_write(UC_ARM_REG_R0, MOCK_THIS_VA)
             mu9.reg_write(UC_ARM_REG_R1, 0x22220002)
             mu9.reg_write(UC_ARM_REG_R2, 0x33330003)
             mu9.reg_write(UC_ARM_REG_R3, 0x44440004)
@@ -824,9 +828,8 @@ def main() -> int:
         "clear_color": (0x3F000000, 0x3E800000, 0x3E000000, 0x3F800000),
         "color_mask": (1, 0, 1, 1),
     }, f"GLES2 state NOT cleanly restored: {s1['gl_state']}"
-    assert s1["resume"]["r0"] == 0x11110001 and s1["resume"]["r1"] == 0x22220002
-    assert s1["resume"]["r2"] == 0x33330003 and s1["resume"]["r3"] == 0x44440004
-    assert s1["resume"]["r4"] == 0xFFFFFFFF and s1["resume"]["r7"] == s1["resume"]["sp"] + 0x18
+    assert s1["resume"]["r0"] == 0x46000000 and s1["resume"]["r1"] == 0x12345678
+    assert s1["resume"]["r4"] == 0x46000000 and s1["resume"]["r7"] == s1["resume"]["sp"] + 8
 
     assert len(s2["clears"]) == 2 and all(c[1] == (0, 0, 0, 0) for c in s2["clears"]), f"Expected 2 transparent clears: {s2['clears']}"
     assert s2["gl_pill_drawn"] == 0 and s2["gl_badge_drawn"] == 0 and s2["gl_draws"] == 2
@@ -838,7 +841,7 @@ def main() -> int:
     assert eg_bad["gles_state"] == 2 and eg_bad["gl_draws"] == 0 and eg_bad["gl_calls"] == 0
 
     print(
-        f"[PASS 9/9] Pre-eglSwapBuffers GLES2 Hook (0x7875c0) PASS "
+        f"[PASS 9/9] Pre-eglSwapBuffers GLES2 Hook (0x793cf4) PASS "
         f"(10/10 sigs, {s1['clears']} glClears, state restored, 1-frame clear, idle=0 GL, fail-closed OK!)"
     )
 

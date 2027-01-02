@@ -701,13 +701,15 @@ static void osd_tick_toast(osd_toast_t *t) {
     if (!ST->toast_active || ST->toast_until_us == 0ULL) return;
     if (mono_us() >= ST->toast_until_us) {
         ST->toast_until_us = 0ULL;
+        ST->toast_active = 0u;
+        __asm__ volatile("dmb" ::: "memory");
         osd_render_toast(0, 1);
     }
 }
 
-/* ---- Pre-eglSwapBuffers GLES2 Zero-Flicker Overlay (libObj.so + 0x007875c0) ----
- * Hooks DMP EGL swap entry (0x007875c0) IMMEDIATELY BEFORE GPU flush & PPF DMA copy (0x7844d0)
- * into ESRAM 0xfe33a000 (Live View) / 0x23a80000 (Menu). Uses libObj.so's statically linked
+/* ---- Pre-eglSwapBuffers GLES2 Zero-Flicker Overlay (libObj.so + 0x00793cf4) ----
+ * Hooks gemini::GraphicsContext3DShaderMusashi::swapBuffers (0x00793cf4) IMMEDIATELY BEFORE
+ * bl #0x738af0 (eglSwapBuffers) on the live UI GLES2 thread! Uses libObj.so's statically linked
  * OpenGL ES 2.0 functions (all 10 verified fail-closed against exact 8-byte prologues!) so the
  * GPU composites Sony's HUD + our pill/badge into one single atomic PPF DMA frame — ZERO flicker! */
 #define GLES_OFF_ENABLE         0x0076a490u
@@ -720,7 +722,7 @@ static void osd_tick_toast(osd_toast_t *t) {
 #define GLES_OFF_GET_INTEGERV   0x00768dd0u
 #define GLES_OFF_GET_FLOATV     0x007690d0u
 #define GLES_OFF_GET_BOOLEANV   0x007693e0u
-#define EGL_SWAP_RESUME_OFF     0x007875CCu
+#define EGL_SWAP_RESUME_OFF     0x00793D00u
 
 typedef void    (*gl_enable_t)(uint32_t cap);
 typedef void    (*gl_disable_t)(uint32_t cap);
@@ -1624,6 +1626,7 @@ static void gyro5_worker_body(void) {
     int32_t pre_sx = 0, pre_sy = 0, pre_sz = 0;
     uint16_t pre_cnt = 0;
     uint16_t last_ring_idx = rd16_le(ring_idx_p) & 0xFu;
+    uint32_t status_logged_hits = 0u;
 
     while (!ST->stop_req) {
         uint8_t rec_now = *rec_flag_p;
@@ -1647,6 +1650,10 @@ static void gyro5_worker_body(void) {
                     last_ring_idx = ridx;
                 }
                 osd_tick_toast(&toast);
+                if (!status_logged_hits && ST->render_hook_hits > 0u) {
+                    status_logged_hits = ST->render_hook_hits;
+                    write_status(init_drv ? "ARMED" : "NO_CARD", "none", init_drv);
+                }
                 sleep_ns(CFG_IDLE_POLL_NS);
                 continue;
             }
@@ -1804,14 +1811,16 @@ __attribute__((visibility("default"))) void gyro5_off(int reason) {
 }
 '''
 
-TRAMPOLINE_S = r'''/* Relocated prologue trampoline for DMP eglSwapBuffers (libObj.so + 0x007875c0).
- * Original 12 bytes at 0x007875c0..0x007875cb (zero PC-relative instructions!):
- *   2d e9 f0 4f : push.w {r4, r5, r6, r7, r8, sb, sl, fp, lr}  (4 B)
- *   97 b0       : sub    sp, #0x5c                              (2 B)
- *   06 af       : add    r7, sp, #0x18                          (2 B)
- *   4f f0 ff 34 : mov.w  r4, #-1                                (4 B)
- * core.bin (TGT1 word_patches) patches gyro5_egl_resume_addr = maps_lib_base("libObj.so") + 0x007875cd
- * BEFORE installing the 12-byte hook at libObj.so + 0x007875c0.
+TRAMPOLINE_S = r'''/* Relocated prologue trampoline for gemini::GraphicsContext3DShaderMusashi::swapBuffers
+ * (libObj.so + 0x00793cf4 -> calls bl #0x738af0 eglSwapBuffers).
+ * Original 12 bytes at 0x00793cf4..0x00793cff (zero PC-relative instructions!):
+ *   90 b5       : push {r4, r7, lr}        (2 B)
+ *   83 b0       : sub  sp, #0xc            (2 B)
+ *   04 46       : mov  r4, r0              (2 B)
+ *   02 af       : add  r7, sp, #8          (2 B)
+ *   d0 f8 68 11 : ldr.w r1, [r0, #0x168]   (4 B)
+ * core.bin (TGT1 word_patches) patches gyro5_egl_resume_addr = maps_lib_base("libObj.so") + 0x00793d01
+ * BEFORE installing the 12-byte hook at libObj.so + 0x00793cf4.
  */
 .syntax unified
 .thumb
@@ -1822,15 +1831,16 @@ TRAMPOLINE_S = r'''/* Relocated prologue trampoline for DMP eglSwapBuffers (libO
 .hidden gyro5_orig_egl_swap
 .thumb_func
 gyro5_orig_egl_swap:
-    push.w {r4, r5, r6, r7, r8, sb, sl, fp, lr}
-    sub    sp, #0x5c
-    add    r7, sp, #0x18
-    mov.w  r4, #-1
-    ldr.w  pc, [pc, #0]
+    push {r4, r7, lr}
+    sub  sp, #0xc
+    mov  r4, r0
+    add  r7, sp, #8
+    ldr.w r1, [r0, #0x168]
+    ldr.w pc, [pc, #0]
 .global gyro5_egl_resume_addr
 .hidden gyro5_egl_resume_addr
 gyro5_egl_resume_addr:
-    .word  0x007875cd
+    .word  0x00793d01
 
 .section .note.GNU-stack,"",%progbits
 '''
@@ -1843,8 +1853,8 @@ TARGETS_SPEC = {
             "hooks": [
                 {
                     "lib": "libObj.so",
-                    "offset": "0x007875c0",
-                    "orig_hex": "2de9f04f97b006af4ff0ff34",
+                    "offset": "0x00793cf4",
+                    "orig_hex": "90b583b0044602afd0f86811",
                     "handler_sym": "gyro5_egl_swap_hook",
                 }
             ],
@@ -1852,7 +1862,7 @@ TARGETS_SPEC = {
                 {
                     "symbol": "gyro5_egl_resume_addr",
                     "lib": "libObj.so",
-                    "value": "0x007875cd",
+                    "value": "0x00793d01",
                 }
             ],
         }
