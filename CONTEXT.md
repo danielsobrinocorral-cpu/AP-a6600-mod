@@ -31,7 +31,11 @@
   - `build_double_exposure_20210810_kit.py` (`5,124 B`, live Sony `Fsys_Open` ABI + `/dev/mmca` lock + 16-bit/cRAW, 5/5 Unicorn PASS)
   - `build_af_box_burst_20210810_kit.py` (`4,256 B`, **Playback AF Box**: hooks `MprIf::PlayStillImage` to parse live EXIF MakerNote `0x2027` `FocusLocation` + unzoomed Single Photo Playback GLES2 box/cross at exact rotated coordinate, 6/6 Unicorn PASS)
   - `build_opengate_20210810_kit.py` (`4,008 B`, parameterized `ORIL` + 1 RLC1 reloc, `--check` PASS)
-  - **Mutual exclusions:** `PhotonBin 6MP` vs `DoubleExposure` (both hook `libObj.so + 0x00DF1D20`); `AfBoxBurst` vs `GyroLogV5` (both hook `libObj.so + 0x00793cf4`).
+  - **Mutual exclusions (`EXC1` auto-switching + upgraded `core.bin`):** `core.c` now runs `excl_group` auto-disable **before** checking hook bytes so shared-hook mods auto-switch cleanly from the Mods menu (`core.bin` SHA-256 `b854d1f9...`, `21,536 B`):
+    - **Group 1 (RAW):** `PhotonBin 6MP` ↔ `DoubleExposure` (`libObj.so + 0x00DF1D20`)
+    - **Group 2 (GLES2 overlay):** `GyroLogV5` ↔ `Playback AF Box` (`libObj.so + 0x00793cf4`)
+    - **Group 3 (Video sensor/encoder):** `Cine422` ↔ `OpenGate4K`
+    - Verified by `audit/test_excl_groups_verify.py` (0 ungrouped hook overlaps across all 9 mods!).
 - [ ] **Step 3C — Run Live 5-Second Super-Scan & Rebuild Kits with `--scan-report`:** Execute `libJit_super_scan_a6600.so`, pull `/tmp_bt/super_scan_report.txt`, rebuild each kit passing `--scan-report <path>`, and live-test one by one.
 - [ ] **Step 4 — Optional Magic-Lantern-Style SD Autoload (`docs/AUTOLOAD_PRISMBOOT_DESIGN.md`):** Design complete (tiny read-only boot hook + pure-RAM SD load: stock SD = 100% stock, modded SD = auto-loads from `PRIVATE/PRISM/`). Zero flash changes until Steps 1–3 are proven and explicitly approved.
 - [ ] **Step 5 — AlphaPrism Upstream Contribution:** Finalize sanitized `ALPHAPRISM_ILCE6600_CONTRIBUTION.md` (zero personal paths/usernames/serials/Sony `.bin` files).

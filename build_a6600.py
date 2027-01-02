@@ -242,6 +242,47 @@ def stage_mlv2() -> Path:
     )
     (d / "mlv2_guard.c").write_text(g_txt.replace(anchor, g_insert + anchor, 1), encoding="utf-8")
 
+    # Patch staged core.c so excl_group auto-disables conflicting active mods BEFORE checking hook bytes!
+    core_c = (d / "core.c").read_text(encoding="utf-8")
+    old_tgl = (
+        "        for (uint32_t h = 0; h < m->hook_count; h++)\n"
+        "            if (ml_memcmp((void *)m->hooks[h].target, m->hooks[h].orig, m->hooks[h].size)) {\n"
+        "                ml_log(\"tgl_err\", 2u);   /* target bytes differ: another patch is present */\n"
+        "                m->invalid = 1;\n"
+        "                return;\n"
+        "            }\n"
+        "        if (m->excl_group) {\n"
+        "            Ctx *c = ctx_get();\n"
+        "            for (uint32_t i = 0; i < c->mod_count; i++) {\n"
+        "                Mod *o = &c->mods[i];\n"
+        "                if (o != m && o->enabled && o->excl_group == m->excl_group) {\n"
+        "                    toggle_arg(o, 0);\n"
+        "                    if (o->enabled) return;\n"
+        "                }\n"
+        "            }\n"
+        "        }"
+    )
+    new_tgl = (
+        "        if (m->excl_group) {\n"
+        "            Ctx *c = ctx_get();\n"
+        "            for (uint32_t i = 0; i < c->mod_count; i++) {\n"
+        "                Mod *o = &c->mods[i];\n"
+        "                if (o != m && o->enabled && o->excl_group == m->excl_group) {\n"
+        "                    toggle_arg(o, 0);\n"
+        "                    if (o->enabled) return;\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        for (uint32_t h = 0; h < m->hook_count; h++)\n"
+        "            if (ml_memcmp((void *)m->hooks[h].target, m->hooks[h].orig, m->hooks[h].size)) {\n"
+        "                ml_log(\"tgl_err\", 2u);   /* target bytes differ: another patch is present */\n"
+        "                m->invalid = 1;\n"
+        "                return;\n"
+        "            }"
+    )
+    assert old_tgl in core_c, "core.c toggle_arg excl_group anchor missing"
+    (d / "core.c").write_text(core_c.replace(old_tgl, new_tgl, 1), encoding="utf-8")
+
     # Relocatable shim linker script (+0x1000)
     shim_ld = (d / "shim.ld").read_text(encoding="utf-8")
     shim_ld_rel = shim_ld.replace("0x05662800", "0x05663800").replace("0x05663000", "0x05664000")
@@ -549,9 +590,49 @@ def build_opengate4k(og_dir: Path, mod_ld: Path) -> dict[str, Any]:
     return pack_info
 
 
+def build_core_only(d: Path) -> dict[str, Any]:
+    out = BUILD / "mlv2"
+    out.mkdir(parents=True, exist_ok=True)
+    common = [
+        str(ZIG), "cc",
+        "--target=thumb-linux-gnueabi",
+        "-mcpu=cortex_a5+vfp3d16", "-mfloat-abi=softfp",
+        "-Xclang", "-target-feature", "-Xclang", "+no-movt",
+        "-Os", "-ffreestanding", "-fno-builtin", "-nostdlib",
+        "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-stack-protector",
+        "-fomit-frame-pointer", "-fno-tree-vectorize",
+        "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-DMLV2_TARGET_ILCE6600=1",
+    ]
+    run(common + ["-fpie", "-fvisibility=hidden", "-c", str(d / "core.c"), "-o", str(out / "core.o")])
+    audit_obj_relocs(out / "core.o")
+    run([str(ZIG), "ld.lld", "--build-id=none", "-T", str(d / "core.ld"),
+         str(out / "core.o"), "-o", str(out / "core.elf")])
+    audit_elf(out / "core.elf", check_neon=True, check_helpers=True)
+
+    _core_addr, core, csyms = extract_elf_text((out / "core.elf").read_bytes(), expected_code_addr=0)
+    init = csyms.get("core_init", 0)
+    if init != 1 or len(core) > CORE_MAX:
+        raise SystemExit(f"core_init must be 1 (got {init:#x}); core size={len(core)}")
+    core_bin = struct.pack("<5I", CORE_MAGIC, CORE_VERSION, len(core), fnv1a_32(core), init) + core
+    (out / "core.bin").write_bytes(core_bin)
+    info = {
+        "bytes": len(core),
+        "file_bytes": len(core_bin),
+        "fnv1a_32": hex(fnv1a_32(core)),
+        "sha256": sha256_file(out / "core.bin"),
+    }
+    print(json.dumps(info, indent=2))
+    return info
+
+
 def main() -> int:
     if not ZIG.exists():
         raise SystemExit(f"Zig not found at {ZIG}")
+    if "--core-only" in sys.argv[1:]:
+        mlv2_dir = stage_mlv2()
+        build_core_only(mlv2_dir)
+        return 0
     if BUILD.exists():
         shutil.rmtree(BUILD)
     BUILD.mkdir(parents=True)

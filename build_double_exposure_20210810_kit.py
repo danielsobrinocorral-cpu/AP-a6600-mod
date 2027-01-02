@@ -64,7 +64,7 @@ PINNED_LOADER_INPUTS = {
     ),
     "core.bin": (
         PORT / "build" / "mlv2" / "core.bin",
-        "52069f645c6ea38be406b25e1a4a6459378a11aee42bdbda39011e137f72971c",
+        "b854d1f9ac8086150b0356e68a4168f30281d88acba6bfe166f2cc1ad02cc70b",
         0o600,
     ),
 }
@@ -885,6 +885,7 @@ def main() -> int:
             "--submenu-item", "Mode:0:2-Shot Auto|Hold Frame A|Capture A",
             "--submenu-item", "Blend:0:50/50 Avg|Lighten|Additive|70/30|30/70",
             "--submenu-item", "Output:0:Match Input|14-bit cRAW",
+            "--excl-group", "1",
             "--out", str(mod_out),
         ],
         cwd=LOADER_ROOT,

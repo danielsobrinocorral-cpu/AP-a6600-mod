@@ -72,7 +72,7 @@ PINNED_LOADER_INPUTS = {
     ),
     "core.bin": (
         PORT / "build" / "mlv2" / "core.bin",
-        "52069f645c6ea38be406b25e1a4a6459378a11aee42bdbda39011e137f72971c",
+        "b854d1f9ac8086150b0356e68a4168f30281d88acba6bfe166f2cc1ad02cc70b",
         0o600,
     ),
 }
@@ -2009,6 +2009,7 @@ def main() -> None:
             "--on", "gyro5_on", "--off", "gyro5_off",
             "--bss", "256",
             "--targets-json", str(targets_json),
+            "--excl-group", "2",
             "--out", str(prod_mod),
         ],
         cwd=LOADER_ROOT, capture_output=True, text=True,

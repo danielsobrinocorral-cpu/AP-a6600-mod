@@ -80,9 +80,11 @@ All 7 remaining mods plus one unified strictly read-only Super-Scanner are **com
 | **`Playback AF Box`** (`build_af_box_burst_20210810_kit.py`) | `4,256 B` `.mod` | 6/6 PASS | Hooks `MprIf::PlayStillImage` for live EXIF MakerNote `0x2027` (`FocusLocation`) + GLES2 box/cross strictly in unzoomed Single Photo Playback |
 | **`OpenGate4K`** (`build_opengate_20210810_kit.py`) | `4,008 B` `.mod` | `--check` PASS | Parameterized `ORIL`, 1 `RLC1` reloc word, fail-closed until live `av-cam.bin` diff |
 
-> **Mutual Exclusions (load one from each pair at a time):**
-> - `PhotonBin 6MP` vs `DoubleExposure`: both hook `libObj.so + 0x00DF1D20` (`MakeRawInfoArea`).
-> - `AfBoxBurst` vs `GyroLogV5`: both hook `libObj.so + 0x00793cf4` (`swapBuffers`).
+> **Mutual Exclusions (`EXC1` Auto-Switching via upgraded `core.bin` `b854d1f9...`):**
+> Enabling any mod automatically disables the conflicting active mod in the same group **before** checking hook bytes — verified by `audit/test_excl_groups_verify.py` (0 ungrouped hook overlaps across all 9 mods):
+> - **Group 1 (RAW):** `PhotonBin 6MP` ↔ `DoubleExposure` (`libObj.so + 0x00DF1D20`)
+> - **Group 2 (GLES2 overlay):** `GyroLogV5` ↔ `Playback AF Box` (`libObj.so + 0x00793cf4`)
+> - **Group 3 (Video sensor/encoder):** `Cine422` ↔ `OpenGate4K`
 
 ## 4. Future / Optional Next Projects
 1. **Magic-Lantern-Style SD Autoload (`docs/AUTOLOAD_PRISMBOOT_DESIGN.md`):** Design ready (stock SD = 100% stock, modded SD = auto-loads from `PRIVATE/PRISM/`); intentionally deferred until explicitly requested.
