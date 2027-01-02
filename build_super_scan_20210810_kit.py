@@ -599,6 +599,12 @@ static void scan_viewu2(rpt_t *r, uint8_t *buf) {
     static const uint8_t MTF_ENTER_SIG[16] = {
         0x00,0xf5,0xc2,0x33,0x03,0xf5,0x2c,0x73,0x2d,0xe9,0xf0,0x43,0x8b,0xb0,0x0d,0x46
     };
+    static const uint8_t PB_VIEW_BASE_SIG[20] = {
+        0x0e,0x4b,0x0f,0x4a,0x7b,0x44,0x80,0xb5,0x00,0xaf,0x9b,0x58,0x18,0x68,0x10,0xf0,0x80,0x0f,0x0b,0xd1
+    };
+    static const uint8_t PB_ENLARGE_SIG[16] = {
+        0x03,0x4b,0x04,0x4a,0x7b,0x44,0x80,0xb5,0x00,0xaf,0x9b,0x58,0x18,0x70,0x80,0xbd
+    };
 
     long fd = sc3(SYS_open, (long)"/usr/lib/viewUnified2.so", O_RDONLY, 0);
     if (fd < 0) { r_str(r, "VIEWU2_ERR=OPEN\n"); return; }
@@ -607,6 +613,8 @@ static void scan_viewu2(rpt_t *r, uint8_t *buf) {
     int eof = 0;
     uint32_t af_off = 0u, af_callee = 0u, af_hits = 0u;
     uint32_t me_off = 0u, me_hits = 0u;
+    uint32_t pb_vb_off = 0u, pb_vb_hits = 0u;
+    uint32_t pb_en_off = 0u, pb_en_hits = 0u;
 
     for (;;) {
         uint32_t old_avail = avail;
@@ -648,6 +656,12 @@ static void scan_viewu2(rpt_t *r, uint8_t *buf) {
             } else if (rem >= 16u && p[0] == 0x00u && p[1] == 0xf5u && eq_bytes(p, MTF_ENTER_SIG, 16u)) {
                 if (me_hits == 0u) me_off = cur;
                 me_hits++;
+            } else if (rem >= 20u && p[0] == 0x0eu && p[1] == 0x4bu && eq_bytes(p, PB_VIEW_BASE_SIG, 20u)) {
+                if (pb_vb_hits == 0u) pb_vb_off = cur;
+                pb_vb_hits++;
+            } else if (rem >= 16u && p[0] == 0x03u && p[1] == 0x4bu && eq_bytes(p, PB_ENLARGE_SIG, 16u)) {
+                if (pb_en_hits == 0u) pb_en_off = cur;
+                pb_en_hits++;
             }
             cur += 2u;
         }
@@ -671,40 +685,88 @@ static void scan_viewu2(rpt_t *r, uint8_t *buf) {
     }
     r_kv_dec(r, "MTF_MENU_ENTER_HITS", me_hits);
     if (me_hits > 0u) r_kv_hex(r, "MTF_MENU_ENTER_OFF", me_off);
+    r_kv_dec(r, "PB_GET_VIEW_BASE_HITS", pb_vb_hits);
+    if (pb_vb_hits > 0u) r_kv_hex(r, "PB_GET_VIEW_BASE_OFF", pb_vb_off);
+    r_kv_dec(r, "PB_SET_ENLARGE_HITS", pb_en_hits);
+    if (pb_en_hits > 0u) r_kv_hex(r, "PB_SET_ENLARGE_OFF", pb_en_off);
 }
 
 static void scan_libmpr(rpt_t *r, uint8_t *buf) {
+    static const uint8_t PLAY_S1[16] = {
+        0x2d,0xe9,0xf0,0x41,0x05,0x46,0x00,0xaf,0x0c,0x46,0x90,0x46,0x1e,0x46,0x00,0x21
+    };
+    static const uint8_t PLAY_S2[8] = {
+        0x21,0x46,0x42,0x46,0x33,0x46,0x28,0x68
+    };
     uint32_t sz = 0u, h4k = 0u, conput_fnv = 0u;
     int got_cp = 0;
+    uint32_t ps_off = 0u, ps_hits = 0u;
     long fd = sc3(SYS_open, (long)"/usr/lib/libmpr.so", O_RDONLY, 0);
     if (fd < 0) { r_str(r, "LIBMPR_ERR=OPEN\n"); return; }
 
-    uint32_t off = 0u, h = 0x811C9DC5u, hlen = 0u;
+    uint32_t base_off = 0u, avail = 0u, scanned_to = 0u, h = 0x811C9DC5u, hlen = 0u;
+    int eof = 0;
     for (;;) {
-        long n = sc3(SYS_read, fd, (long)buf, (long)BUF_SZ);
-        if (n <= 0) break;
-        uint32_t u = (uint32_t)n;
-        if (hlen < 4096u) {
-            uint32_t take = 4096u - hlen;
-            if (u < take) take = u;
-            for (uint32_t i = 0; i < take; i++) h = (h ^ (uint32_t)buf[i]) * 0x01000193u;
-            hlen += take;
+        uint32_t old_avail = avail;
+        while (avail < BUF_SZ) {
+            long rd = sc3(SYS_read, fd, (long)(buf + avail), (long)(BUF_SZ - avail));
+            if (rd <= 0) { eof = 1; break; }
+            avail += (uint32_t)rd;
         }
-        /* ConPutWriteStill @ 0x00869d24 (12 bytes) */
-        if (!got_cp && off <= 0x00869d24u && off + u >= 0x00869d30u) {
-            conput_fnv = fnv1a_32(buf + (0x00869d24u - off), 12u);
-            got_cp = 1;
+        if (avail > old_avail) {
+            uint32_t delta = avail - old_avail;
+            if (hlen < 4096u) {
+                uint32_t take = 4096u - hlen;
+                if (delta < take) take = delta;
+                for (uint32_t i = 0; i < take; i++) h = (h ^ (uint32_t)buf[old_avail + i]) * 0x01000193u;
+                hlen += take;
+            }
+            /* ConPutWriteStill @ 0x00869d24 (12 bytes) */
+            if (!got_cp && base_off <= 0x00869d24u && base_off + avail >= 0x00869d30u) {
+                conput_fnv = fnv1a_32(buf + (0x00869d24u - base_off), 12u);
+                got_cp = 1;
+            }
+            sz += delta;
         }
-        off += u;
+
+        uint32_t end_abs = base_off + avail;
+        uint32_t limit = eof ? end_abs : (avail > 256u ? (end_abs - 256u) : base_off);
+        uint32_t cur = scanned_to;
+        if (cur < base_off) cur = base_off;
+        cur = (cur + 1u) & ~1u;
+
+        while (cur < limit) {
+            uint32_t pos = cur - base_off;
+            uint32_t rem = avail - pos;
+            const uint8_t *p = buf + pos;
+            if (rem >= 0x38u && p[0] == 0x2du && p[1] == 0xe9u &&
+                eq_bytes(p, PLAY_S1, 16u) &&
+                eq_bytes(p + 22u, PLAY_S2, 8u) &&
+                rd_u32(p + 0x34u) == 0x10000052u) {
+                if (ps_hits == 0u) ps_off = cur;
+                ps_hits++;
+            }
+            cur += 2u;
+        }
+        scanned_to = cur;
+        if (eof) break;
+        if (avail > 256u) {
+            uint32_t drop = (avail - 256u) & ~3u;
+            uint32_t keep = avail - drop;
+            copy_bytes(buf, buf + drop, keep);
+            base_off += drop;
+            avail = keep;
+        }
     }
     sc1(SYS_close, fd);
-    sz = off;
     h4k = h;
     r_str(r, "LIB_LIBMPR="); r_dec32(r, sz); r_str(r, ":0x"); r_hex32(r, h4k); r_ch(r, '\n');
     if (got_cp) {
         r_kv_hex(r, "WS_CONPUT_FNV12", conput_fnv);
         r_kv_hex(r, "WS_CONPUT_OFF", (conput_fnv == 0x955cb16fu) ? 0x00869d24u : 0u);
     }
+    r_kv_dec(r, "MPR_PLAY_STILL_HITS", ps_hits);
+    if (ps_hits > 0u) r_kv_hex(r, "MPR_PLAY_STILL_OFF", ps_off);
 }
 
 static void check_im_and_nvram(rpt_t *r, uint8_t *buf) {

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Offline builder for Sony ILCE-6600 (38114_05.2021081001) AfBoxBurst (SMOD v2 + TGT1 + SMNU).
+"""Offline builder for Sony ILCE-6600 (38114_05.2021081001) Playback AF Box (SMOD v2 + TGT1 + SMNU).
 
-Dual TGT1 hooks locked to ORIL_DATA_VA / ORIL_DATA_SZ (override via --scan-report):
-  1. viewUnified2.so + 0x002e3f88 (IsAfAreaVisibleInStillMode, 12B: 80b500af71f646ea031f012b)
-     PC-relative blx #0x15541c handled cleanly via indirect `blx ip` from TGT1 word_patch!
-     Returns 1 when active so AF box stays visible in single & burst stills.
-  2. libObj.so + 0x00793cf4 (swapBuffers, 12B: 90b583b0044602afd0f86811, resume +13)
-     Pre-swap GLES2 hollow 4-edge box (4 glScissor + glClear calls) using the exact 10
-     verified GLES2 prologues from build_gyrolog_v5_kit.py, full GL state save/restore,
-     1-frame transparent clear on OFF, and fail-closed skip on any prologue mismatch.
+True in-camera Photo Playback Focus Frame Display:
+  1. Hooks libmpr.so MprIf::PlayStillImage (0x0089ca28 default, 12B PC-independent prologue, resume +13):
+     Parses Sony EXIF MakerNote tag 0x2027 (FocusLocation) live from PlayStillImageOutParam.exifReadBuf
+     (supporting both LE "II" and BE "MM" TIFF, raw or "SONY DSC " MakerNote headers, SHORT/LONG values,
+     and EXIF Orientation 0x0112 with mainRotate fallback).
+     Clears has_focus on non-EXIF / manual-focus photos so stale boxes vanish immediately.
+  2. Hooks libObj.so + 0x00793cf4 (swapBuffers, 12B prologue, resume +13):
+     Gated strictly to unzoomed Single Photo Playback via viewUnified2.so:
+       * CmnForUseMultipleViewStatus::getCurrentViewPbBase() in {0x10, 0x20000000} (20B prologue check)
+       * CmnForUseMultipleViewStatus::setEnlargeViewOpen GOT flag == 0 (16B prologue check + PIC decode)
+     Draws a crisp hollow GLES2 focus box (+ optional center cross) at the exact rotated,
+     letterbox/pillarbox-corrected focus coordinate using the 10 verified GLES2 prologues.
+     Full GLES2 state save/restore; erases prior box on move/zoom/exit/OFF/manual-focus photo.
 
 MUTUAL EXCLUSION: Hooks libObj.so + 0x00793cf4 — do NOT load simultaneously with GyroLogV5!
 """
@@ -64,10 +69,11 @@ PINNED_LOADER_INPUTS = {
 
 DEFAULT_ORIL_VA = 0x6450E500
 DEFAULT_ORIL_SZ = 0x000D103C
-DEFAULT_STILL_VIS_OFF = 0x002E3F88
-DEFAULT_CALLEE_OFF = 0x0015541C
+DEFAULT_PLAY_STILL_OFF = 0x0089CA28
+DEFAULT_GET_VIEW_BASE_OFF = 0x004116D4
+DEFAULT_SET_ENLARGE_OFF = 0x004113D4
 DEFAULT_GLES_SWAP_OFF = 0x00793CF4
-ORIG_STILL_VIS_HEX = "80b500af71f646ea031f012b"
+ORIG_PLAY_STILL_HEX = "2de9f041054600af0c469046"
 ORIG_GLES_SWAP_HEX = "90b583b0044602afd0f86811"
 
 STRICT_BAD_RELOC_TYPES = {2, 21, 22, 26, 27, 38, 43, 44, 47, 48}
@@ -79,34 +85,28 @@ TRAMP_S = r'''.syntax unified
 .thumb
 .section .text
 
-/* Relocated IsAfAreaVisibleInStillMode trampoline (viewUnified2.so + 0x002e3f88):
- * Original 12 bytes:
- *   80b5      push {r7, lr}
+/* Relocated MprIf::PlayStillImage trampoline (libmpr.so + 0x0089ca28):
+ * Original 12 bytes (100% PC-independent!):
+ *   2de9f041  push.w {r4, r5, r6, r7, r8, lr}
+ *   0546      mov r5, r0
  *   00af      add r7, sp, #0
- *   71f646ea  blx #0x15541c   (PC-relative! Replaced with indirect blx ip via TGT1 word_patch)
- *   031f      subs r3, r0, #4
- *   012b      cmp r3, #1
- * Continues at viewUnified2.so + 0x002e3f95 (preserving r0, r3, and APSR flags). */
+ *   0c46      mov r4, r1
+ *   9046      mov r8, r2
+ * Resumes at +0x0c | 1 (executes mov r6, r3 cleanly). */
 .balign 4
-.global afbox_orig_still_vis
-.hidden afbox_orig_still_vis
+.global afbox_orig_play_still
+.hidden afbox_orig_play_still
 .thumb_func
-afbox_orig_still_vis:
-    push {r7, lr}
+afbox_orig_play_still:
+    push.w {r4, r5, r6, r7, r8, lr}
+    mov r5, r0
     add r7, sp, #0
-    ldr.w ip, afbox_callee_word
-    blx ip
-    subs r3, r0, #4
-    cmp r3, #1
-    ldr.w pc, afbox_resume_vis_word
-.balign 4
-.global afbox_callee_word
-.hidden afbox_callee_word
-afbox_callee_word:
-    .word 0
-.global afbox_resume_vis_word
-.hidden afbox_resume_vis_word
-afbox_resume_vis_word:
+    mov r4, r1
+    mov r8, r2
+    ldr.w pc, [pc, #0]
+.global afbox_resume_play_word
+.hidden afbox_resume_play_word
+afbox_resume_play_word:
     .word 0
 
 /* Pre-eglSwapBuffers trampoline (libObj.so + 0x00793cf4):
@@ -136,20 +136,21 @@ afbox_resume_swap_word:
 .section .note.GNU-stack,"",%progbits
 '''
 
-AFBOX_C = r'''/* Sony ILCE-6600 AfBoxBurst (SMOD v2 + TGT1 + SMNU).
+PLAYBACK_AFBOX_C = r'''/* Sony ILCE-6600 Playback AF Box (Focus Frame Display in Photo Review).
  *
- * Dual hook:
- *   1. viewUnified2.so IsAfAreaVisibleInStillMode -> returns 1 when active.
- *   2. libObj.so swapBuffers (0x00793cf4) -> hollow 4-edge GLES2 box with full state restore.
+ * Hooks:
+ *   1. libmpr.so MprIf::PlayStillImage -> parses Sony EXIF MakerNote 0x2027 (FocusLocation).
+ *   2. libObj.so swapBuffers (0x00793cf4) -> draws hollow GLES2 box (+ cross) strictly in
+ *      unzoomed Single Photo Playback (gated by viewUnified2.so).
  *
  * Submenu cfg[0..2] at __smod_bss + 4:
- *   cfg[0] Mode     : 0=Box + Unlock, 1=Unlock Only
- *   cfg[1] Box Size : 0=Small, 1=Medium, 2=Large
- *   cfg[2] Color    : 0=Green, 1=White, 2=Cyan, 3=Yellow
+ *   cfg[0] Style    : 0=Box + Cross, 1=Box Only
+ *   cfg[1] Box Size : 0=Small (28), 1=Medium (44), 2=Large (64)
+ *   cfg[2] Color    : 0=Green, 1=Red, 2=White, 3=Cyan
  */
 #include <stdint.h>
 
-#define AFB_MAGIC               0x42584641u /* "AFXB" */
+#define AFB_MAGIC               0x42584650u /* "PFXB" */
 
 #define GLES_OFF_ENABLE         0x0076a490u
 #define GLES_OFF_DISABLE        0x0076a700u
@@ -206,13 +207,20 @@ static const gles_sig_t GLES_SIGS[10] = {
 
 struct afb_state {
     uint32_t magic;
-    uint8_t  cfg[8];         /* offset 4: Mode, Box Size, Color */
+    uint8_t  cfg[8];          /* offset 4: Style, Box Size, Color */
     volatile uint32_t active;
-    volatile uint32_t vis_hits;
+    volatile uint32_t has_focus;
+    volatile uint32_t photo_seq;
+    volatile uint32_t img_w;
+    volatile uint32_t img_h;
+    volatile uint32_t focus_x;
+    volatile uint32_t focus_y;
+    volatile uint32_t orient; /* EXIF 1, 3, 6, 8 */
     volatile uint32_t gl_draws;
     volatile uint8_t  gles_state; /* 0=uninit, 1=ok, 2=sig_mismatch */
-    volatile uint8_t  box_drawn;  /* 1 if last swap had a box drawn (for 1-frame clear) */
-    uint8_t  pad[2];
+    volatile uint8_t  pb_state;   /* 0=uninit, 1=ok, 2=sig_mismatch */
+    volatile uint8_t  box_drawn;
+    uint8_t  pad0;
     uint32_t last_bx;
     uint32_t last_by;
     uint32_t last_bw;
@@ -222,29 +230,223 @@ struct afb_state {
 extern uint8_t __smod_bss[] __attribute__((visibility("hidden")));
 #define ST ((struct afb_state *)__smod_bss)
 
-extern uint32_t afbox_orig_still_vis(uint32_t obj) __attribute__((visibility("hidden")));
+extern int afbox_orig_play_still(void *self, uint32_t handle, void *in_param, void *out_param)
+    __attribute__((visibility("hidden")));
 extern uint32_t afbox_orig_egl_swap(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
     __attribute__((visibility("hidden")));
 
 __attribute__((section(".text"), visibility("hidden"), used, aligned(4)))
 volatile uint32_t afbox_libobj_base = 0;
+__attribute__((section(".text"), visibility("hidden"), used, aligned(4)))
+volatile uint32_t afbox_fn_get_pb_base = 0;
+__attribute__((section(".text"), visibility("hidden"), used, aligned(4)))
+volatile uint32_t afbox_fn_set_enlarge = 0;
 
 static int is_user_ptr(uint32_t p) {
-    return (p >= 0x01000000u && p < 0xbf000000u && (p & 3u) == 0u);
+    return (p >= 0x01000000u && p < 0xbf000000u);
+}
+
+/* Shift-subtract unsigned 32-bit division (zero __aeabi_uidiv helper!). */
+static uint32_t u32_div(uint32_t num, uint32_t den) {
+    if (den == 0u) return 0u;
+    uint32_t q = 0u, rem = 0u;
+    for (int i = 31; i >= 0; i--) {
+        rem = (rem << 1) | ((num >> (uint32_t)i) & 1u);
+        if (rem >= den) {
+            rem -= den;
+            q |= (1u << (uint32_t)i);
+        }
+    }
+    return q;
+}
+
+static uint16_t rd16_e(const uint8_t *p, int be) {
+    return be ? (uint16_t)(((uint32_t)p[0] << 8) | p[1])
+              : (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+}
+static uint32_t rd32_e(const uint8_t *p, int be) {
+    return be ? (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3])
+              : ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+static uint32_t rd32_le(const volatile uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Parse Sony EXIF MakerNote tag 0x2027 (FocusLocation) from PlayStillImageOutParam.exifReadBuf. */
+static int parse_sony_focus_exif(const uint8_t *buf, uint32_t sz,
+                                 uint32_t *out_w, uint32_t *out_h,
+                                 uint32_t *out_x, uint32_t *out_y,
+                                 uint32_t *out_orient) {
+    if (!buf || sz < 64u || sz > 262144u) return 0;
+
+    /* Locate TIFF header ("II*\0" or "MM\0*") within first 32 bytes. */
+    uint32_t tiff_off = 0xffffffffu;
+    int be = 0;
+    for (uint32_t i = 0u; i + 8u <= 32u && i + 8u <= sz; i++) {
+        if (buf[i] == 'I' && buf[i + 1u] == 'I' && buf[i + 2u] == 0x2au && buf[i + 3u] == 0x00u) {
+            tiff_off = i; be = 0; break;
+        }
+        if (buf[i] == 'M' && buf[i + 1u] == 'M' && buf[i + 2u] == 0x00u && buf[i + 3u] == 0x2au) {
+            tiff_off = i; be = 1; break;
+        }
+    }
+    if (tiff_off == 0xffffffffu) return 0;
+
+    const uint8_t *tiff = buf + tiff_off;
+    uint32_t tlen = sz - tiff_off;
+    uint32_t ifd0 = rd32_e(tiff + 4u, be);
+    if (ifd0 + 2u > tlen) return 0;
+
+    uint32_t orient = 0u;
+    uint32_t exif_ifd = 0u;
+    uint32_t n0 = rd16_e(tiff + ifd0, be);
+    if (n0 > 128u) n0 = 128u;
+    for (uint32_t i = 0u; i < n0; i++) {
+        uint32_t eo = ifd0 + 2u + i * 12u;
+        if (eo + 12u > tlen) break;
+        uint16_t tag = rd16_e(tiff + eo, be);
+        if (tag == 0x0112u) {
+            uint16_t ov = rd16_e(tiff + eo + 8u, be);
+            if (ov == 1u || ov == 3u || ov == 6u || ov == 8u) orient = ov;
+        } else if (tag == 0x8769u) {
+            exif_ifd = rd32_e(tiff + eo + 8u, be);
+        }
+    }
+    if (!exif_ifd || exif_ifd + 2u > tlen) return 0;
+
+    uint32_t mn_off = 0u, mn_cnt = 0u;
+    uint32_t ne = rd16_e(tiff + exif_ifd, be);
+    if (ne > 128u) ne = 128u;
+    for (uint32_t i = 0u; i < ne; i++) {
+        uint32_t eo = exif_ifd + 2u + i * 12u;
+        if (eo + 12u > tlen) break;
+        if (rd16_e(tiff + eo, be) == 0x927Cu) {
+            mn_cnt = rd32_e(tiff + eo + 4u, be);
+            mn_off = rd32_e(tiff + eo + 8u, be);
+            break;
+        }
+    }
+    if (!mn_off || mn_cnt < 16u || mn_off > tlen || mn_cnt > tlen - mn_off) return 0;
+
+    const uint8_t *mn = tiff + mn_off;
+    uint32_t mn_ifd = mn_off;
+    /* Optional 12-byte "SONY DSC \0\0\0" MakerNote header */
+    if (mn_cnt >= 14u &&
+        mn[0] == 'S' && mn[1] == 'O' && mn[2] == 'N' && mn[3] == 'Y' &&
+        mn[4] == ' ' && mn[5] == 'D' && mn[6] == 'S' && mn[7] == 'C' && mn[8] == ' ') {
+        mn_ifd = mn_off + 12u;
+    }
+    if (mn_ifd + 2u > tlen) return 0;
+
+    uint32_t nm = rd16_e(tiff + mn_ifd, be);
+    if (nm > 256u) nm = 256u;
+    for (uint32_t i = 0u; i < nm; i++) {
+        uint32_t eo = mn_ifd + 2u + i * 12u;
+        if (eo + 12u > tlen) break;
+        if (rd16_e(tiff + eo, be) != 0x2027u) continue;
+        uint16_t type = rd16_e(tiff + eo + 2u, be);
+        uint32_t cnt  = rd32_e(tiff + eo + 4u, be);
+        uint32_t voff = rd32_e(tiff + eo + 8u, be);
+        if (cnt < 4u) return 0;
+        uint32_t esz = (type == 3u) ? 2u : ((type == 4u) ? 4u : 0u);
+        if (!esz || voff > tlen || cnt * esz > tlen - voff) return 0;
+        const uint8_t *vp = tiff + voff;
+        uint32_t w = (esz == 2u) ? rd16_e(vp + 0u, be) : rd32_e(vp + 0u, be);
+        uint32_t h = (esz == 2u) ? rd16_e(vp + esz, be) : rd32_e(vp + esz, be);
+        uint32_t fy = (esz == 2u) ? rd16_e(vp + esz * 2u, be) : rd32_e(vp + esz * 2u, be);
+        uint32_t fx = (esz == 2u) ? rd16_e(vp + esz * 3u, be) : rd32_e(vp + esz * 3u, be);
+        if (w < 100u || h < 100u || fx >= w || fy >= h) return 0;
+        *out_w = w; *out_h = h; *out_x = fx; *out_y = fy; *out_orient = orient;
+        return 1;
+    }
+    return 0;
+}
+
+__attribute__((visibility("default"), used))
+int afbox_play_still_hook(void *self, uint32_t handle, void *in_param, void *out_param) {
+    int rc = afbox_orig_play_still(self, handle, in_param, out_param);
+    if (ST->magic == AFB_MAGIC && ST->active && rc == 0 && is_user_ptr((uint32_t)(uintptr_t)out_param)) {
+        const volatile uint8_t *op = (const volatile uint8_t *)out_param;
+        uint32_t main_rot = rd32_le(op + 0x10u);
+        uint32_t err_exif = rd32_le(op + 0x20u);
+        uint32_t buf_va   = rd32_le(op + 0x24u);
+        uint32_t buf_sz   = rd32_le(op + 0x28u);
+        uint8_t  is_exif  = op[0x34u];
+
+        /* Always clear first so flipping to a manual-focus/non-EXIF photo hides old box. */
+        ST->has_focus = 0u;
+        __asm__ volatile("dmb" ::: "memory");
+
+        if (err_exif == 0u && is_exif != 0u && is_user_ptr(buf_va) && buf_sz >= 64u && buf_sz <= 262144u) {
+            uint32_t w = 0u, h = 0u, fx = 0u, fy = 0u, orient = 0u;
+            if (parse_sony_focus_exif((const uint8_t *)(uintptr_t)buf_va, buf_sz, &w, &h, &fx, &fy, &orient)) {
+                if (orient == 0u) {
+                    if (main_rot == 1u) orient = 6u;
+                    else if (main_rot == 2u) orient = 3u;
+                    else if (main_rot == 3u) orient = 8u;
+                    else orient = 1u;
+                }
+                ST->img_w = w;
+                ST->img_h = h;
+                ST->focus_x = fx;
+                ST->focus_y = fy;
+                ST->orient = orient;
+                __asm__ volatile("dmb" ::: "memory");
+                ST->has_focus = 1u;
+                ST->photo_seq++;
+            }
+        }
+    }
+    return rc;
+}
+
+static int pb_gate_unzoomed_single(void) {
+    static const uint8_t SIG_VB[20] = {
+        0x0e,0x4b,0x0f,0x4a,0x7b,0x44,0x80,0xb5,0x00,0xaf,0x9b,0x58,0x18,0x68,0x10,0xf0,0x80,0x0f,0x0b,0xd1
+    };
+    static const uint8_t SIG_EN[16] = {
+        0x03,0x4b,0x04,0x4a,0x7b,0x44,0x80,0xb5,0x00,0xaf,0x9b,0x58,0x18,0x70,0x80,0xbd
+    };
+    uint32_t fn_vb = afbox_fn_get_pb_base;
+    uint32_t fn_en = afbox_fn_set_enlarge;
+    if (ST->pb_state == 2u) return 0;
+    if (!is_user_ptr(fn_vb & ~1u) || !is_user_ptr(fn_en & ~1u)) return 0;
+    if (ST->pb_state == 0u) {
+        const volatile uint8_t *pv = (const volatile uint8_t *)(uintptr_t)(fn_vb & ~1u);
+        const volatile uint8_t *pe = (const volatile uint8_t *)(uintptr_t)(fn_en & ~1u);
+        for (uint32_t i = 0u; i < 20u; i++) {
+            if (pv[i] != SIG_VB[i]) { ST->pb_state = 2u; return 0; }
+        }
+        for (uint32_t i = 0u; i < 16u; i++) {
+            if (pe[i] != SIG_EN[i]) { ST->pb_state = 2u; return 0; }
+        }
+        ST->pb_state = 1u;
+    }
+
+    uint32_t (*get_pb)(void) = (void *)(uintptr_t)(fn_vb | 1u);
+    uint32_t pb = get_pb();
+    if (pb != 0x10u && pb != 0x20000000u) return 0;
+
+    /* Decode PIC GOT slot inside CmnForUseMultipleViewStatus::setEnlargeViewOpen(bool). */
+    uint32_t fe = fn_en & ~1u;
+    uint32_t w1 = rd32_le((const volatile uint8_t *)(uintptr_t)(fe + 0x10u));
+    uint32_t w2 = rd32_le((const volatile uint8_t *)(uintptr_t)(fe + 0x14u));
+    uint32_t slot = (fe + 8u) + w1 + w2;
+    if (!is_user_ptr(slot)) return 1;
+    uint32_t flag_ptr = rd32_le((const volatile uint8_t *)(uintptr_t)slot);
+    if (!is_user_ptr(flag_ptr)) return 1;
+    return (*(const volatile uint8_t *)(uintptr_t)flag_ptr == 0u) ? 1 : 0;
 }
 
 static int gles_bind(gles_api_t *gl) {
     uint32_t base = afbox_libobj_base;
-    if (!is_user_ptr(base)) return 0;
+    if (!is_user_ptr(base) || (base & 3u) != 0u) return 0;
     if (ST->gles_state == 2u) return 0;
     if (ST->gles_state == 0u) {
         for (uint32_t i = 0u; i < 10u; i++) {
             const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)(base + GLES_SIGS[i].off);
             for (uint32_t j = 0u; j < 8u; j++) {
-                if (p[j] != GLES_SIGS[i].sig[j]) {
-                    ST->gles_state = 2u;
-                    return 0;
-                }
+                if (p[j] != GLES_SIGS[i].sig[j]) { ST->gles_state = 2u; return 0; }
             }
         }
         ST->gles_state = 1u;
@@ -262,38 +464,67 @@ static int gles_bind(gles_api_t *gl) {
     return 1;
 }
 
-static void gl_edge(const gles_api_t *gl, uint32_t fb_h,
+static void gl_rect(const gles_api_t *gl, uint32_t fb_h,
                     uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (w == 0u || h == 0u || y + h > fb_h) return;
     gl->scissor((int32_t)x, (int32_t)(fb_h - y - h), (int32_t)w, (int32_t)h);
     gl->clear(0x4000u);
 }
 
-static void draw_hollow_box(const gles_api_t *gl, uint32_t fb_w, uint32_t fb_h,
-                            uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh,
-                            uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
-    (void)fb_w;
+static void draw_focus_box(const gles_api_t *gl, uint32_t fb_h,
+                           uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh,
+                           int with_cross, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
     const uint32_t t = 2u;
     gl->clear_color(r, g, b, a);
-    gl_edge(gl, fb_h, bx, by, bw, t);                 /* top */
-    gl_edge(gl, fb_h, bx, by + bh - t, bw, t);        /* bottom */
-    gl_edge(gl, fb_h, bx, by, t, bh);                 /* left */
-    gl_edge(gl, fb_h, bx + bw - t, by, t, bh);        /* right */
+    gl_rect(gl, fb_h, bx, by, bw, t);                 /* top */
+    gl_rect(gl, fb_h, bx, by + bh - t, bw, t);        /* bottom */
+    gl_rect(gl, fb_h, bx, by, t, bh);                 /* left */
+    gl_rect(gl, fb_h, bx + bw - t, by, t, bh);        /* right */
+    if (with_cross && bw >= 16u && bh >= 16u) {
+        uint32_t cx = bx + (bw >> 1);
+        uint32_t cy = by + (bh >> 1);
+        gl_rect(gl, fb_h, cx - 5u, cy - 1u, 10u, 2u); /* horiz cross */
+        gl_rect(gl, fb_h, cx - 1u, cy - 5u, 2u, 10u); /* vert cross */
+    }
 }
 
-__attribute__((visibility("default"), used))
-uint32_t afbox_still_vis_hook(uint32_t obj) {
-    if (ST->magic == AFB_MAGIC && ST->active) {
-        ST->vis_hits++;
-        return 1u;
+static void map_focus_to_fb(uint32_t img_w, uint32_t img_h, uint32_t fx, uint32_t fy,
+                            uint32_t orient, uint32_t fb_w, uint32_t fb_h,
+                            uint32_t *out_cx, uint32_t *out_cy) {
+    if (orient == 6u || orient == 8u) {
+        /* Portrait (90 CW or 270 CW): pillarboxed to full fb_h. */
+        uint32_t disp_h = fb_h;
+        uint32_t disp_w = u32_div(fb_h * img_h, img_w);
+        if (disp_w > fb_w) disp_w = fb_w;
+        uint32_t ox = (fb_w - disp_w) >> 1;
+        if (orient == 6u) {
+            *out_cx = ox + u32_div((img_h - 1u - fy) * disp_w, img_h);
+            *out_cy = u32_div(fx * disp_h, img_w);
+        } else {
+            *out_cx = ox + u32_div(fy * disp_w, img_h);
+            *out_cy = u32_div((img_w - 1u - fx) * disp_h, img_w);
+        }
+    } else {
+        /* Landscape (1 or 3): letterboxed to full fb_w. */
+        uint32_t disp_w = fb_w;
+        uint32_t disp_h = u32_div(fb_w * img_h, img_w);
+        if (disp_h > fb_h) disp_h = fb_h;
+        uint32_t oy = (fb_h - disp_h) >> 1;
+        uint32_t nx = (orient == 3u) ? (img_w - 1u - fx) : fx;
+        uint32_t ny = (orient == 3u) ? (img_h - 1u - fy) : fy;
+        *out_cx = u32_div(nx * disp_w, img_w);
+        *out_cy = oy + u32_div(ny * disp_h, img_h);
     }
-    return afbox_orig_still_vis(obj);
 }
 
 __attribute__((visibility("default"), used))
 uint32_t afbox_egl_swap_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
-    int want_draw = (ST->magic == AFB_MAGIC && ST->active && ST->cfg[0] == 0u);
-    int want_clr  = (!want_draw && ST->box_drawn != 0u);
+    int want_draw = 0;
+    if (ST->magic == AFB_MAGIC && ST->active && ST->has_focus) {
+        want_draw = pb_gate_unzoomed_single();
+    }
+    int want_clr = (!want_draw && ST->box_drawn != 0u);
+
     if (want_draw || want_clr) {
         gles_api_t gl;
         if (gles_bind(&gl)) {
@@ -314,22 +545,35 @@ uint32_t afbox_egl_swap_hook(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
             gl.enable(0x0C11u);
 
             if (want_draw) {
+                uint32_t cx = fb_w >> 1, cy = fb_h >> 1;
+                map_focus_to_fb(ST->img_w, ST->img_h, ST->focus_x, ST->focus_y,
+                                ST->orient, fb_w, fb_h, &cx, &cy);
                 uint32_t sz_idx = (ST->cfg[1] <= 2u) ? ST->cfg[1] : 1u;
-                uint32_t bw = (sz_idx == 0u) ? 44u : ((sz_idx == 2u) ? 96u : 68u);
+                uint32_t bw = (sz_idx == 0u) ? 28u : ((sz_idx == 2u) ? 64u : 44u);
                 uint32_t bh = bw;
-                uint32_t bx = (fb_w - bw) >> 1;
-                uint32_t by = (fb_h - bh) >> 1;
-                /* Color float bits: 0=Green, 1=White, 2=Cyan, 3=Yellow */
+                uint32_t bx = (cx > (bw >> 1)) ? (cx - (bw >> 1)) : 0u;
+                uint32_t by = (cy > (bh >> 1)) ? (cy - (bh >> 1)) : 0u;
+                if (bx + bw > fb_w) bx = fb_w - bw;
+                if (by + bh > fb_h) by = fb_h - bh;
+
+                /* Erase old box region first if it moved or resized. */
+                if (ST->box_drawn && (ST->last_bx != bx || ST->last_by != by || ST->last_bw != bw)) {
+                    gl.clear_color(0u, 0u, 0u, 0u);
+                    gl_rect(&gl, fb_h, ST->last_bx, ST->last_by, ST->last_bw, ST->last_bh);
+                }
+
+                /* Color float bits: 0=Green, 1=Red, 2=White, 3=Cyan */
                 uint32_t r = 0x3DCCCCCDu, g = 0x3F800000u, b = 0x3E800000u;
-                if (ST->cfg[2] == 1u)      { r = 0x3F800000u; g = 0x3F800000u; b = 0x3F800000u; }
-                else if (ST->cfg[2] == 2u) { r = 0x00000000u; g = 0x3F800000u; b = 0x3F800000u; }
-                else if (ST->cfg[2] == 3u) { r = 0x3F800000u; g = 0x3F800000u; b = 0x00000000u; }
-                draw_hollow_box(&gl, fb_w, fb_h, bx, by, bw, bh, r, g, b, 0x3F800000u);
+                if (ST->cfg[2] == 1u)      { r = 0x3F800000u; g = 0x3E4CCCCDu; b = 0x3E4CCCCDu; }
+                else if (ST->cfg[2] == 2u) { r = 0x3F800000u; g = 0x3F800000u; b = 0x3F800000u; }
+                else if (ST->cfg[2] == 3u) { r = 0x00000000u; g = 0x3F800000u; b = 0x3F800000u; }
+
+                draw_focus_box(&gl, fb_h, bx, by, bw, bh, (ST->cfg[0] == 0u), r, g, b, 0x3F800000u);
                 ST->last_bx = bx; ST->last_by = by; ST->last_bw = bw; ST->last_bh = bh;
                 ST->box_drawn = 1u;
             } else {
-                draw_hollow_box(&gl, fb_w, fb_h, ST->last_bx, ST->last_by,
-                                ST->last_bw, ST->last_bh, 0u, 0u, 0u, 0u);
+                gl.clear_color(0u, 0u, 0u, 0u);
+                gl_rect(&gl, fb_h, ST->last_bx, ST->last_by, ST->last_bw, ST->last_bh);
                 ST->box_drawn = 0u;
             }
 
@@ -458,7 +702,7 @@ def c_array(name: str, data: bytes) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build AfBoxBurst_a6600_20210810.mod")
+    ap = argparse.ArgumentParser(description="Build Playback AF Box (AfBoxBurst_a6600_20210810.mod)")
     ap.add_argument("--scan-report", type=Path, help="Optional super_scan_report.txt path")
     ap.add_argument("--check", action="store_true", help="Verify built artifacts match manifest SHA-256")
     args = ap.parse_args()
@@ -468,14 +712,15 @@ def main() -> int:
         for key in ("mod", "archive", "libjit"):
             p = Path(mf[key]["path"])
             assert sha256_bytes(p.read_bytes()) == mf[key]["sha256"], f"SHA mismatch on {key}"
-        print("AF_BOX_BURST CHECK PASS.")
+        print("PLAYBACK_AF_BOX CHECK PASS.")
         return 0
 
     kv = parse_scan_report(args.scan_report)
     oril_va = int(kv.get("ORIL_DATA_VA", hex(DEFAULT_ORIL_VA)), 0)
     oril_sz = int(kv.get("ORIL_DATA_SZ", hex(DEFAULT_ORIL_SZ)), 0)
-    still_vis_off = int(kv.get("AFBOX_STILL_VIS_OFF", hex(DEFAULT_STILL_VIS_OFF)), 0)
-    callee_off = int(kv.get("AFBOX_CALLEE_OFF", hex(DEFAULT_CALLEE_OFF)), 0)
+    play_still_off = int(kv.get("MPR_PLAY_STILL_OFF", hex(DEFAULT_PLAY_STILL_OFF)), 0)
+    get_vb_off = int(kv.get("PB_GET_VIEW_BASE_OFF", hex(DEFAULT_GET_VIEW_BASE_OFF)), 0)
+    set_en_off = int(kv.get("PB_SET_ENLARGE_OFF", hex(DEFAULT_SET_ENLARGE_OFF)), 0)
     swap_off = int(kv.get("GLES_SWAP_OFF", hex(DEFAULT_GLES_SWAP_OFF)), 0)
 
     if STAGE.exists():
@@ -485,7 +730,7 @@ def main() -> int:
     STAGE.mkdir(parents=True)
     OUT.mkdir(parents=True)
 
-    (STAGE / "af_box_burst.c").write_text(AFBOX_C, encoding="ascii", newline="\n")
+    (STAGE / "af_box_burst.c").write_text(PLAYBACK_AFBOX_C, encoding="ascii", newline="\n")
     (STAGE / "af_box_burst_trampoline.S").write_text(TRAMP_S, encoding="ascii", newline="\n")
 
     common = [
@@ -515,10 +760,10 @@ def main() -> int:
                 "oril_bc": oril_sz,
                 "hooks": [
                     {
-                        "lib": "viewUnified2.so",
-                        "offset": still_vis_off,
-                        "orig_hex": ORIG_STILL_VIS_HEX,
-                        "handler_sym": "afbox_still_vis_hook",
+                        "lib": "libmpr.so",
+                        "offset": play_still_off,
+                        "orig_hex": ORIG_PLAY_STILL_HEX,
+                        "handler_sym": "afbox_play_still_hook",
                     },
                     {
                         "lib": "libObj.so",
@@ -528,10 +773,11 @@ def main() -> int:
                     },
                 ],
                 "word_patches": [
-                    {"symbol": "afbox_callee_word", "lib": "viewUnified2.so", "value": callee_off},
-                    {"symbol": "afbox_resume_vis_word", "lib": "viewUnified2.so", "value": still_vis_off + 13},
+                    {"symbol": "afbox_resume_play_word", "lib": "libmpr.so", "value": play_still_off + 13},
                     {"symbol": "afbox_resume_swap_word", "lib": "libObj.so", "value": swap_off + 13},
                     {"symbol": "afbox_libobj_base", "lib": "libObj.so", "value": 0},
+                    {"symbol": "afbox_fn_get_pb_base", "lib": "viewUnified2.so", "value": get_vb_off | 1},
+                    {"symbol": "afbox_fn_set_enlarge", "lib": "viewUnified2.so", "value": set_en_off},
                 ],
             }
         ]
@@ -544,15 +790,15 @@ def main() -> int:
         [
             sys.executable, "-m", "tools.research.pack_mod_v2",
             "--elf", str(elf_out),
-            "--name", "AF Box Burst",
+            "--name", "Playback AF Box",
             "--on", "afbox_on", "--off", "afbox_off",
             "--bss", "64",
             "--submenu-bss-off", "4",
             "--submenu-cfg", "afbox_cfg",
             "--targets-json", str(tgt_json),
-            "--submenu-item", "Mode:0:Box + Unlock|Unlock Only",
+            "--submenu-item", "Style:0:Box + Cross|Box Only",
             "--submenu-item", "Box Size:1:Small|Medium|Large",
-            "--submenu-item", "Color:0:Green|White|Cyan|Yellow",
+            "--submenu-item", "Color:0:Green|Red|White|Cyan",
             "--out", str(mod_out),
         ],
         cwd=LOADER_ROOT,
@@ -561,7 +807,7 @@ def main() -> int:
     mod_bytes = mod_out.read_bytes()
     mod_sha = sha256_bytes(mod_bytes)
     smod_info = parse_smod(mod_bytes)
-    assert smod_info.name == "AF Box Burst" and smod_info.lifecycle
+    assert smod_info.name == "Playback AF Box" and smod_info.lifecycle
     assert pack_info.get("submenu_items") == 3
 
     all_members = list(PINNED_LOADER_INPUTS.items()) + [
@@ -607,10 +853,12 @@ def main() -> int:
 
     manifest = {
         "target": "ILCE-6600 (38114_05.2021081001)",
+        "feature": "Playback Focus Frame Display (reads live EXIF MakerNote 0x2027 FocusLocation)",
         "oril": {"b8": hex(oril_va), "bc": hex(oril_sz)},
         "hooks": {
-            "still_vis_off": hex(still_vis_off),
-            "still_vis_callee_off": hex(callee_off),
+            "play_still_off": hex(play_still_off),
+            "get_view_base_off": hex(get_vb_off),
+            "set_enlarge_off": hex(set_en_off),
             "gles_swap_off": hex(swap_off),
         },
         "mutual_exclusion": "Hooks libObj.so + 0x00793cf4 (swapBuffers) — do NOT load simultaneously with GyroLogV5!",

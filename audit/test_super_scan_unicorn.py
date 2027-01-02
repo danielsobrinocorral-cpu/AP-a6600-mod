@@ -133,6 +133,12 @@ def main() -> int:
     vu_small[:4096] = vu_real[:4096]
     vu_small[0x1000:0x1000 + 24] = vu_real[0x002e3f88:0x002e3f88 + 24]
     vu_small[0x2000:0x2000 + 16] = vu_real[0x005ada14:0x005ada14 + 16]
+    vu_small[0x3000:0x3000 + 32] = vu_real[0x004116d4:0x004116d4 + 32]
+    vu_small[0x4000:0x4000 + 32] = vu_real[0x004113d4:0x004113d4 + 32]
+
+    lm_small = bytearray(0x00008000)
+    lm_small[:4096] = lm_real[:4096]
+    lm_small[0x2000:0x2000 + 64] = lm_real[0x0089ca28:0x0089ca28 + 64]
 
     vfs: dict[str, bytes] = {
         "/proc/mounts": b"tmpfs /tmp_bt tmpfs rw,nosuid,nodev 0 0\n",
@@ -143,7 +149,7 @@ def main() -> int:
         "/usr/lib/libObj.so": bytes(lo_small),
         "/usr/lib/viewUnified2.so": bytes(vu_small),
         "/usr/lib/CautionConfig.so": ca_real[:8192],
-        "/usr/lib/libmpr.so": lm_real[:8192],
+        "/usr/lib/libmpr.so": bytes(lm_small),
         "/usr/lib/libInfraFsys.so": fs_real,
         "/usr/bin/im.elf": im_real,
     }
@@ -276,6 +282,9 @@ def main() -> int:
     assert kv["FP_STEP_FOCUS_HITS"] == "1" and kv["FP_STEP_FOCUS_OFF"] == "0x00005000", kv
     assert kv["AFBOX_STILL_VIS_HITS"] == "1" and kv["AFBOX_STILL_VIS_OFF"] == "0x00001000", kv
     assert kv["MTF_MENU_ENTER_HITS"] == "1" and kv["MTF_MENU_ENTER_OFF"] == "0x00002000", kv
+    assert kv["PB_GET_VIEW_BASE_HITS"] == "1" and kv["PB_GET_VIEW_BASE_OFF"] == "0x00003000", kv
+    assert kv["PB_SET_ENLARGE_HITS"] == "1" and kv["PB_SET_ENLARGE_OFF"] == "0x00004000", kv
+    assert kv["MPR_PLAY_STILL_HITS"] == "1" and kv["MPR_PLAY_STILL_OFF"] == "0x00002000", kv
     assert kv["LIB_IMELF"].startswith("21820:"), kv
     assert kv["LIB_FSYS"].startswith("411504:0xe1c5b626"), kv
     print("ALL SUPER-SCAN UNICORN CHECKS PASS.")
